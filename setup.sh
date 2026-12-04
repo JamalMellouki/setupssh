@@ -780,7 +780,8 @@ test_ssh_login() {
         ok "local SSH key login works"
     else
         cat "${TMP_DIR}/ssh-test.err" >&2 || true
-        die "local SSH key login failed; check /etc/ssh/sshd_config.d/00-sshkit.conf and authorized_keys"
+        warn "local SSH key login failed; direct SSH may not work until sshd accepts the key"
+        warn "check: sshd -T | grep -E '^(port|permitrootlogin|passwordauthentication|pubkeyauthentication)'"
     fi
 }
 

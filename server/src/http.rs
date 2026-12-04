@@ -198,6 +198,17 @@ impl Request {
         }
         None
     }
+
+    /// `Authorization: Bearer <token>`, used when a proxy strips custom headers.
+    pub fn bearer_token(&self) -> Option<&str> {
+        let header = self.header("authorization")?;
+        let mut pieces = header.splitn(2, ' ');
+        let scheme = pieces.next().unwrap_or("");
+        if !scheme.eq_ignore_ascii_case("bearer") {
+            return None;
+        }
+        pieces.next().map(str::trim).filter(|value| !value.is_empty())
+    }
 }
 
 fn split_target(target: &str) -> Result<(String, Option<String>), String> {

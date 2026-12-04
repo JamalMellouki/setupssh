@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 APP = "sshkit"
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 DEFAULT_SERVER_CONFIG = "/etc/sshkit/config.json"
 DEFAULT_REMOTE_SSHKIT = "/opt/sshkit/sshkit.py"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
@@ -556,6 +556,9 @@ def ws_connect(url: str, token: str = "", timeout: float = 20.0) -> Tuple[socket
         ]
         if token:
             lines.append(f"X-SSHKit-Token: {token}")
+            # Some HTTP reverse proxies strip custom X-* headers; keep a
+            # standard header as well.
+            lines.append(f"Authorization: Bearer {token}")
         request = "\r\n".join(lines) + "\r\n\r\n"
         sock.sendall(request.encode("ascii"))
         received = bytearray()

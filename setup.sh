@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 umask 027
 
-VERSION="1.0.0"
+VERSION="1.0.1"
 REPO="JamalMellouki/setupssh"
 REPO_URL="https://github.com/${REPO}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/main"

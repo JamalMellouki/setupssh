@@ -310,6 +310,7 @@ fn handle_ssh(mut conn: Conn, req: Request, state: State, peer: SocketAddr) {
     let presented = req
         .header("x-sshkit-token")
         .or_else(|| req.query_token())
+        .or_else(|| req.bearer_token())
         .unwrap_or("");
     if !crate::crypto::ct_eq(presented.as_bytes(), state.token.as_bytes()) {
         let _ = write_text(&mut conn, 403, "forbidden: bad websocket token\n");

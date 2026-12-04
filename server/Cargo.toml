@@ -1,6 +1,6 @@
 [package]
 name = "sshkitd"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 description = "Single-port SSH-friendly HTTP/WebSocket router"
 license = "MIT"

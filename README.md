@@ -155,6 +155,11 @@ python3 sshkit.py tunnel lab -L 5432:127.0.0.1:5432
 This fallback is **not** plain `ssh`; plain OpenSSH has no built-in WebSocket
 transport. Use it only when direct SSH is unavailable.
 
+The generated `/root/sshkit-invite.txt` includes a ready-to-paste
+`Client invite (sshkit.py)` string. The WebSocket endpoint accepts the token in
+`X-SSHKit-Token`, `?token=`, or `Authorization: Bearer`; the last form works
+through proxies that strip custom headers. `sshkit.py` sends both headers.
+
 ### Portal and routes
 
 Open `https://app.example.net/` and authenticate with the portal user/password

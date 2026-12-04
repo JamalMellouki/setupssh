@@ -1,0 +1,72 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-musl
+            arch: x86_64
+          - target: aarch64-unknown-linux-musl
+            arch: aarch64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cross
+        uses: taiki-e/install-action@cross
+
+      - name: Build static binary
+        run: |
+          cross build --release --target "${{ matrix.target }}" --manifest-path server/Cargo.toml
+          mkdir -p dist
+          cp "server/target/${{ matrix.target }}/release/sshkitd" "dist/sshkitd-${{ matrix.arch }}"
+          file "dist/sshkitd-${{ matrix.arch }}"
+
+      - name: Self-test (native only)
+        if: matrix.arch == 'x86_64'
+        run: "dist/sshkitd-${{ matrix.arch }} selftest"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sshkitd-${{ matrix.arch }}
+          path: dist/sshkitd-${{ matrix.arch }}
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "$GITHUB_REF_NAME" \
+            --generate-notes \
+            || gh release upload "$GITHUB_REF_NAME" dist/* --clobber

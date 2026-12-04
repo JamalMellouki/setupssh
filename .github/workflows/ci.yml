@@ -1,0 +1,45 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo --version
+          if ! command -v shellcheck >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq shellcheck
+          fi
+          shellcheck --version | head -n 2
+
+      - name: Build with rustc
+        run: |
+          rustc --edition 2021 -O server/src/main.rs -o /tmp/sshkitd
+          /tmp/sshkitd --version
+          /tmp/sshkitd selftest
+
+      - name: Cargo tests
+        run: cargo test --manifest-path server/Cargo.toml
+
+      - name: Shell checks
+        run: |
+          bash -n setup.sh
+          bash -n tests/integration.sh
+          shellcheck -S warning setup.sh tests/integration.sh
+
+      - name: Integration test
+        run: bash tests/integration.sh

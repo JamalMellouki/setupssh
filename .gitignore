@@ -1,0 +1,31 @@
+# runtime / secrets
+sshkit_data.json
+keys/
+sshkit_keys/
+sshkit_known_hosts
+known_hosts
+*invite*.txt
+*.token
+sshkit-invite.txt
+*.log
+
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# rust build output
+target/
+server/target/
+*.rs.bk
+
+# local test artifacts
+sshkitd
+sshkitd-*
+*.bak
+
+# editor
+.idea/
+.vscode/
+.DS_Store

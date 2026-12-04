@@ -803,7 +803,7 @@ public_health() {
 write_invite() {
     local public="${C_PUBLIC_URL:-$PUBLIC_URL}" ssh_host="${C_SSH_PUBLIC_HOST:-$SSH_PUBLIC_HOST}"
     local ssh_port="${C_SSH_PUBLIC_PORT:-${SSH_PUBLIC_PORT:-$SSH_PORT}}"
-    local ws_url="" host_display="" host_key_fp="" key_text=""
+    local ws_url="" host_display="" host_key_fp="" key_text="" token="" host_key="" client_invite=""
     if [ -n "$public" ]; then
         case "$public" in
             https://*) ws_url="wss://${public#https://}/ssh" ;;
@@ -818,9 +818,17 @@ write_invite() {
     fi
     if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
         host_key_fp=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $2}' || true)
+        host_key=$(cat /etc/ssh/ssh_host_ed25519_key.pub)
     fi
     if [ -n "$KEY_PATH" ] && [ -f "$KEY_PATH" ]; then
         key_text=$(cat "$KEY_PATH")
+    fi
+    token=$(cat "$TOKEN_FILE" 2>/dev/null || true)
+    if [ -n "$token" ] && [ -n "$ws_url" ]; then
+        local client_host="${ssh_host:-127.0.0.1}" json
+        json=$(printf '{"v":1,"name":"lab","transport":"wss","ssh_host":"%s","ssh_user":"%s","ssh_port":%s,"ws_url":"%s","token":"%s","host_key":"%s","identity_file":"keys/lab_ed25519"}' \
+            "$client_host" "$SSH_USER" "$ssh_port" "$ws_url" "$token" "$host_key")
+        client_invite=$(printf '%s' "$json" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '=')
     fi
 
     {
@@ -851,7 +859,20 @@ write_invite() {
         fi
         echo "WebSocket fallback:"
         echo "  URL:   ${ws_url:-not configured}"
-        echo "  Token: $(cat "$TOKEN_FILE" 2>/dev/null || echo 'not configured')"
+        echo "  Token: ${token:-not configured}"
+        if [ -n "$client_invite" ]; then
+            echo
+            echo "Client invite (sshkit.py):"
+            echo "  ${client_invite}"
+            echo
+            echo "  On a laptop with Python 3 and OpenSSH:"
+            echo "    curl -fsSL https://raw.githubusercontent.com/JamalMellouki/setupssh/main/sshkit.py -o sshkit.py"
+            echo "    python3 sshkit.py keygen --name lab"
+            echo "    # append the printed public key to /root/.ssh/authorized_keys"
+            echo "    python3 sshkit.py import --invite '<client invite>'"
+            echo "    python3 sshkit.py connect lab"
+            echo "  Or save the private key above as keys/lab_ed25519 instead of keygen."
+        fi
         echo
         echo "Portal:"
         echo "  URL:  ${public}/"

@@ -298,6 +298,15 @@ detect_ssh_port() {
     printf '%s\n' "$port"
 }
 
+port_in_use() {
+    local port="$1"
+    command_exists ss || return 1
+    ss -ltn 2>/dev/null | awk -v suffix=":${port}" '
+        NR > 1 && substr($4, length($4) - length(suffix) + 1) == suffix { found = 1 }
+        END { exit(found ? 0 : 1) }
+    '
+}
+
 service_active() {
     systemctl is-active --quiet "$1" 2>/dev/null
 }
@@ -1024,6 +1033,9 @@ install_all() {
     SSH_SERVICE=$(detect_ssh_service)
     ensure_service_user
     ensure_dirs
+    if ! systemctl is-active --quiet sshkit 2>/dev/null && port_in_use "$PORT"; then
+        die "port ${PORT} is already in use. Stop that process, or choose a free --port and point the platform proxy at it. If it is your app, move it to another local port and add: sshkit route add app <port>"
+    fi
     prepare_key
     install_authorized_key
     configure_sshd
@@ -1080,7 +1092,7 @@ main() {
             validate_port "$PORT"
             validate_port "$SSH_PORT"
             [ -n "$SSH_PUBLIC_PORT" ] && validate_port "$SSH_PUBLIC_PORT"
-            check_platform
+            [ "$FORCE" = 1 ] || check_platform
             TMP_DIR=$(mktemp -d /tmp/sshkit-setup.XXXXXX)
             trap 'rm -rf "${TMP_DIR:-}"' EXIT
             SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd || printf '%s' "$PWD")
@@ -1089,7 +1101,7 @@ main() {
         update)
             if [ "$DRY_RUN" = 1 ]; then print_plan; exit 0; fi
             require_root
-            check_platform
+            [ "$FORCE" = 1 ] || check_platform
             TMP_DIR=$(mktemp -d /tmp/sshkit-update.XXXXXX)
             trap 'rm -rf "${TMP_DIR:-}"' EXIT
             SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd || printf '%s' "$PWD")

@@ -3,7 +3,7 @@
 use crate::config::Route;
 use crate::http::{Conn, Request};
 use std::io::{self, Read, Write};
-use std::net::{Shutdown, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
@@ -14,8 +14,10 @@ pub struct Upstream {
 }
 
 pub fn connect(route: &Route) -> io::Result<Upstream> {
-    let addr = format!("127.0.0.1:{}", route.port);
-    let stream = crate::ws::connect_target(&addr, Duration::from_secs(10))?;
+    let addr: SocketAddr = format!("127.0.0.1:{}", route.port)
+        .parse()
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    let stream = TcpStream::connect_timeout(&addr, Duration::from_secs(10))?;
     Ok(Upstream { stream })
 }
 
@@ -27,9 +29,18 @@ pub fn proxy(
     mut upstream: Upstream,
     client_ip: &str,
     proto: &str,
+    keep_auth: bool,
 ) -> io::Result<()> {
     let websocket = req.is_websocket() && route.ws;
-    let head = build_head(req, route, upstream_path, client_ip, proto, websocket);
+    let head = build_head(
+        req,
+        route,
+        upstream_path,
+        client_ip,
+        proto,
+        websocket,
+        keep_auth,
+    );
     upstream.stream.write_all(head.as_bytes())?;
     if !conn.buf.is_empty() {
         upstream.stream.write_all(&conn.buf)?;
@@ -39,11 +50,10 @@ pub fn proxy(
     conn.stream.set_nodelay(true).ok();
     upstream.stream.set_nodelay(true).ok();
 
-    let timeout = if websocket {
-        Duration::from_secs(3600)
-    } else {
-        Duration::from_secs(300)
-    };
+    // Uploads and exec calls can legitimately run for minutes; keep the
+    // tunnel open long enough for the 1 GiB transfer limit and the 600s
+    // execution limit. The API enforces its own tighter limits.
+    let timeout = Duration::from_secs(3600);
     conn.set_read_timeout(Some(timeout))?;
     conn.set_write_timeout(Some(Duration::from_secs(60)))?;
     upstream.stream.set_read_timeout(Some(timeout))?;
@@ -123,6 +133,7 @@ pub fn build_head(
     client_ip: &str,
     proto: &str,
     websocket: bool,
+    keep_auth: bool,
 ) -> String {
     let mut out = String::with_capacity(1024);
     let target = req.target_with_query(upstream_path);
@@ -132,7 +143,9 @@ pub fn build_head(
     let mut original_xff: Option<String> = None;
     for (name, value) in &req.headers {
         match name.as_str() {
-            "connection" | "keep-alive" | "proxy-connection" | "te" | "trailer" => continue,
+            "connection" | "keep-alive" | "proxy-connection" | "proxy-authorization" | "te"
+            | "trailer" => continue,
+            "authorization" if !keep_auth => continue,
             "upgrade" if !websocket => continue,
             "host" => saw_host = true,
             "x-forwarded-for" => {

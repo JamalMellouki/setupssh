@@ -1,4 +1,4 @@
-// Self-contained portal page. No template engine, no asset files.
+// Self-contained status portal. No template engine, no asset files.
 
 use crate::config::Config;
 use crate::http::html_escape;
@@ -6,13 +6,15 @@ use crate::http::html_escape;
 pub fn render(config: &Config) -> String {
     let title = html_escape(&config.portal_title);
     let public = html_escape(config.base_url());
-    let ws = html_escape(&config.ws_url());
-    let ssh_card = match config.ssh_url() {
-        Some(url) => format!(
-            "<div class=\"card ssh\"><span class=\"kicker\">SSH</span><span class=\"value\">{}</span><span class=\"hint\">OpenSSH, key authentication only</span></div>",
-            html_escape(&url)
-        ),
-        None => "<div class=\"card ssh\"><span class=\"kicker\">SSH</span><span class=\"value\">ssh://user@host:22</span><span class=\"hint\">Use the link printed by setup.sh</span></div>".to_string(),
+    let api = html_escape(&config.api_url());
+    let api_port = config.api_port;
+    let auth = if config.auth_pass.is_empty() {
+        "open portal".to_string()
+    } else {
+        format!(
+            "Basic auth · user <code>{}</code>",
+            html_escape(&config.auth_user)
+        )
     };
 
     let mut cards = String::new();
@@ -21,22 +23,20 @@ pub fn render(config: &Config) -> String {
         let path = html_escape(&route.path);
         let port = route.port;
         let ws_label = if route.ws { "WebSocket" } else { "HTTP" };
-        let strip_label = if route.strip { "prefix stripped" } else { "prefix kept" };
+        let strip_label = if route.strip {
+            "prefix stripped"
+        } else {
+            "prefix kept"
+        };
         cards.push_str(&format!(
             "<a class=\"card route\" href=\"{path}\"><span class=\"kicker\">SERVICE</span><span class=\"name\">{name}</span><span class=\"meta\">127.0.0.1:{port} · {ws_label} · {strip_label}</span><span class=\"path\">{path}</span></a>"
         ));
     }
     if cards.is_empty() {
         cards.push_str(
-            "<div class=\"empty\"><strong>No routes yet.</strong><br>From an SSH shell run:<br><code>sshkit route add files 8081</code><br>Then open <code>/r/files/</code>.</div>",
+            "<div class=\"empty\"><strong>No routes yet.</strong><br>Add an internal service on a port from 18082 and up:<br><code>sshkit route add files 18082</code><br>Then open <code>/r/files/</code>.</div>",
         );
     }
-
-    let auth = if config.auth_pass.is_empty() {
-        "open portal".to_string()
-    } else {
-        format!("Basic auth · user <code>{}</code>", html_escape(&config.auth_user))
-    };
 
     format!(
         r#"<!doctype html>
@@ -58,7 +58,7 @@ h1{{font-size:26px;line-height:1.1;margin:0;letter-spacing:-.02em}}
 .grid{{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:14px}}
 .card{{display:flex;flex-direction:column;gap:7px;padding:18px;border:1px solid var(--line);border-radius:16px;background:linear-gradient(180deg,#111a24,#0e151d);color:inherit;text-decoration:none;transition:border-color .15s,transform .15s}}
 .card:hover{{border-color:#3d6ea8;transform:translateY(-2px)}}
-.card.ssh{{grid-column:1/-1;background:linear-gradient(120deg,#10251c,#0e151d 60%);border-color:#1f5138}}
+.card.api{{grid-column:1/-1;background:linear-gradient(120deg,#10251c,#0e151d 60%);border-color:#1f5138}}
 .kicker{{font-size:11px;letter-spacing:.12em;color:var(--muted);font-weight:700}}
 .name{{font-size:18px;font-weight:650}}
 .value{{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:15px;color:#b7f7cf;overflow-wrap:anywhere}}
@@ -73,15 +73,16 @@ footer code{{font-size:12px}}
 <body>
 <main>
 <header><div class="logo"></div><h1>{title}</h1></header>
-<p class="sub">One public HTTPS port. SSH for control. Internal services by path.</p>
+<p class="sub">One public HTTPS port. Root HTTP API for control. Internal services by path.</p>
 <div class="grid">
-{ssh_card}
+<div class="card api"><span class="kicker">CONTROL API</span><span class="value">{api}</span><span class="meta">Bearer key · 127.0.0.1:{api_port} · plain text</span><span class="hint">Use curl from any terminal. The key is stored on the server at /etc/sshkit/api.key (mode 600) and is never shown here.</span></div>
 {cards}
 </div>
 <footer>
 Public URL: <code>{public}</code><br>
-SSH over WebSocket (fallback): <code>{ws}</code><br>
-Portal: {auth} · routes are reloaded automatically when the config changes.
+Control API: <code>{api}</code> · requires <code>Authorization: Bearer &lt;key&gt;</code><br>
+Portal: {auth} · routes are reloaded automatically when the config changes.<br>
+Persistence: both <code>sshkit</code> and <code>sshkit-api</code> are enabled at boot and restart automatically.
 </footer>
 </main>
 </body>

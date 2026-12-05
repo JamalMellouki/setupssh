@@ -2,15 +2,17 @@
 // daemon watches mtimes and reloads without a restart.
 
 use crate::config::{
-    atomic_write, load_routes, read_token, render_routes, validate_name, validate_path, Config,
-    Route,
+    atomic_write, load_routes, port_of, render_routes, validate_name, validate_path, Config,
+    Route, ROUTE_MIN_PORT,
 };
-use crate::crypto::random_hex;
 use crate::http::local_get;
 use std::fs;
+use std::net::{SocketAddr, TcpStream};
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
+
+const API_KEY_FILE: &str = "/etc/sshkit/api.key";
 
 pub fn route_add(
     config_path: &str,
@@ -23,8 +25,11 @@ pub fn route_add(
 ) -> Result<(), String> {
     let config = Config::load(Path::new(config_path))?;
     validate_name(name)?;
-    if port == 0 {
-        return Err("port must be between 1 and 65535".to_string());
+    if port < ROUTE_MIN_PORT {
+        return Err(format!(
+            "route port must be {} or higher (18080/18081 are reserved)",
+            ROUTE_MIN_PORT
+        ));
     }
     let path = path.unwrap_or_else(|| format!("/r/{}/", name));
     validate_path(&path)?;
@@ -114,123 +119,121 @@ pub fn route_list(config_path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn token_rotate(config_path: &str, quiet: bool) -> Result<(), String> {
-    let config = Config::load(Path::new(config_path))?;
-    let token = random_hex(32);
-    atomic_write(&config.token_file, format!("{}\n", token).as_bytes(), 0o640)
-        .map_err(|error| format!("cannot write {}: {}", config.token_file.display(), error))?;
-    // The daemon runs as the unprivileged sshkit user and reads this file
-    // through the sshkit group. Restore ownership after the atomic rename.
-    let owner = Command::new("chown")
-        .arg("root:sshkit")
-        .arg(&config.token_file)
-        .status();
-    match owner {
-        Ok(status) if status.success() => {}
-        _ => eprintln!(
-            "warning: could not set root:sshkit on {}; run: chown root:sshkit {}",
-            config.token_file.display(),
-            config.token_file.display()
-        ),
-    }
-    if quiet {
-        println!("websocket token rotated");
-    } else {
-        println!("websocket token rotated; existing WebSocket clients must reconnect");
-        println!("new token (store it now):");
-        println!("{}", token);
-    }
-    Ok(())
-}
-
 pub fn status(config_path: &str) -> Result<(), String> {
     let config = Config::load(Path::new(config_path))?;
-    let port = listen_port(&config.listen)?;
+    let port = port_of(&config.listen)?;
     println!("config:      {}", config.config_path.display());
     println!("listen:      {}", config.listen);
     println!("public url:  {}", config.base_url());
-    println!("ssh:         {}", config.ssh_url().unwrap_or_else(|| "(not configured)".to_string()));
-    println!("websocket:   {}", config.ws_url());
-    println!("token file:  {}", config.token_file.display());
-    match fs::metadata(&config.token_file) {
+    println!("control api: 127.0.0.1:{}", config.api_port);
+    println!("api key:     {}", API_KEY_FILE);
+    match fs::metadata(API_KEY_FILE) {
         Ok(meta) => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
-                println!("token mode:  {:o}", meta.permissions().mode() & 0o777);
+                println!("key mode:    {:o}", meta.permissions().mode() & 0o777);
             }
             #[cfg(not(unix))]
-            println!("token size:  {} bytes", meta.len());
+            println!("key size:    {} bytes", meta.len());
         }
-        Err(error) => println!("token:       missing ({})", error),
+        Err(error) => println!("api key:     missing ({})", error),
     }
     println!("routes:      {}", config.routes.len());
-    println!("service:     {}", service_state());
+    println!("services:    {}", service_state());
     match local_get("127.0.0.1", port, "/healthz", Duration::from_secs(3)) {
-        Ok((200, _)) => println!("health:      ok (127.0.0.1:{}/healthz)", port),
-        Ok((code, _)) => println!("health:      HTTP {}", code),
-        Err(error) => println!("health:      fail ({})", error),
+        Ok((200, _)) => println!("router:      ok (127.0.0.1:{}/healthz)", port),
+        Ok((code, _)) => println!("router:      HTTP {}", code),
+        Err(error) => println!("router:      fail ({})", error),
+    }
+    if port_open("127.0.0.1", config.api_port) {
+        println!("api port:    ok (127.0.0.1:{})", config.api_port);
+    } else {
+        println!("api port:    fail (127.0.0.1:{})", config.api_port);
     }
     Ok(())
 }
 
 pub fn doctor(config_path: &str, public_url: Option<&str>) -> Result<(), String> {
     let config = Config::load(Path::new(config_path))?;
-    let port = listen_port(&config.listen)?;
+    let port = port_of(&config.listen)?;
     let mut failures = 0usize;
 
     let ok = |label: &str, detail: &str| {
-        println!("[ok]   {}{}", label, if detail.is_empty() { String::new() } else { format!("  {}", detail) });
+        println!(
+            "[ok]   {}{}",
+            label,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", detail)
+            }
+        );
     };
     let mut bad = |label: &str, detail: &str| {
         failures += 1;
-        println!("[fail] {}{}", label, if detail.is_empty() { String::new() } else { format!("  {}", detail) });
+        println!(
+            "[fail] {}{}",
+            label,
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", detail)
+            }
+        );
     };
 
-    match config.token() {
-        Ok(token) => ok("token", &format!("{} characters", token.len())),
-        Err(error) => bad("token", &error),
-    }
-    match fs::metadata(&config.token_file) {
+    match fs::metadata(API_KEY_FILE) {
         Ok(meta) => {
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode() & 0o777;
-                if mode & 0o007 != 0 {
-                    bad("token permissions", &format!("{:o} (not world-readable)", mode));
+                if mode != 0o600 {
+                    bad("api key permissions", &format!("{:o} (expected 600)", mode));
                 } else {
-                    ok("token permissions", &format!("{:o}", mode));
+                    ok("api key permissions", &format!("{:o}", mode));
                 }
             }
             #[cfg(not(unix))]
-            ok("token file", &format!("{} bytes", meta.len()));
+            ok("api key file", &format!("{} bytes", meta.len()));
         }
-        Err(error) => bad("token file", &error.to_string()),
+        Err(error) => bad("api key file", &error.to_string()),
+    }
+    match fs::read_to_string(API_KEY_FILE) {
+        Ok(text) if text.trim().len() == 256 => {
+            ok("api key length", "256 characters")
+        }
+        Ok(text) => bad(
+            "api key length",
+            &format!("{} characters (expected 256)", text.trim().len()),
+        ),
+        Err(error) => bad("api key", &error.to_string()),
     }
     match local_get("127.0.0.1", port, "/healthz", Duration::from_secs(3)) {
-        Ok((200, body)) => ok("health", &format!("{} ({})", String::from_utf8_lossy(&body).trim(), port)),
-        Ok((code, _)) => bad("health", &format!("HTTP {}", code)),
-        Err(error) => bad("health", &error.to_string()),
+        Ok((200, body)) => ok(
+            "router health",
+            &format!("{} ({})", String::from_utf8_lossy(&body).trim(), port),
+        ),
+        Ok((code, _)) => bad("router health", &format!("HTTP {}", code)),
+        Err(error) => bad("router health", &error.to_string()),
+    }
+    if service_active("sshkit") {
+        ok("router service", "sshkit is active");
+    } else {
+        bad("router service", "sshkit is not active");
+    }
+    if service_active("sshkit-api") {
+        ok("api service", "sshkit-api is active");
+    } else {
+        bad("api service", "sshkit-api is not active");
+    }
+    if port_open("127.0.0.1", config.api_port) {
+        ok("api port", &format!("127.0.0.1:{}", config.api_port));
+    } else {
+        bad("api port", &format!("127.0.0.1:{} is closed", config.api_port));
     }
     ok("routes", &format!("{} configured", config.routes.len()));
-    let sshd = if service_active("ssh") {
-        "ssh"
-    } else if service_active("sshd") {
-        "sshd"
-    } else {
-        ""
-    };
-    if sshd.is_empty() {
-        bad("sshd", "service is not active");
-    } else {
-        ok("sshd", &format!("{} is active", sshd));
-    }
-    if let Some(url) = config.ssh_url() {
-        ok("ssh link", &url);
-    } else {
-        eprintln!("[warn] ssh link  no ssh_public_host configured");
-    }
 
     let check_url = public_url
         .map(|value| value.to_string())
@@ -242,9 +245,14 @@ pub fn doctor(config_path: &str, public_url: Option<&str>) -> Result<(), String>
             .args(["-fsS", "--max-time", "10", &check_url])
             .output()
         {
-            Ok(output) if output.status.success() => {
-                ok("public", &format!("{} -> {}", check_url, String::from_utf8_lossy(&output.stdout).trim()))
-            }
+            Ok(output) if output.status.success() => ok(
+                "public",
+                &format!(
+                    "{} -> {}",
+                    check_url,
+                    String::from_utf8_lossy(&output.stdout).trim()
+                ),
+            ),
             Ok(output) => bad(
                 "public",
                 &format!(
@@ -266,56 +274,30 @@ pub fn doctor(config_path: &str, public_url: Option<&str>) -> Result<(), String>
     }
 }
 
-pub fn invite(config_path: &str, show_token: bool) -> Result<(), String> {
-    let config = Config::load(Path::new(config_path))?;
-    println!("direct SSH:");
-    match config.ssh_url() {
-        Some(url) => println!("  {}", url),
-        None => println!("  not configured (set ssh_public_host in {})", config.config_path.display()),
-    }
-    println!("websocket fallback:");
-    println!("  {}", config.ws_url());
-    if show_token {
-        let token = read_token(&config.token_file)?;
-        println!("  token: {}", token);
-    } else {
-        println!("  token: hidden (add --show-token)");
-    }
-    if !config.auth_pass.is_empty() {
-        println!("portal:");
-        println!("  {} (user {})", config.base_url(), config.auth_user);
-    }
-    Ok(())
-}
-
-pub fn listen_port(listen: &str) -> Result<u16, String> {
-    let port = if listen.starts_with('[') {
-        listen
-            .rsplit_once("]:")
-            .map(|(_, port)| port)
-            .ok_or_else(|| format!("invalid listen address: {}", listen))?
-    } else {
-        listen
-            .rsplit_once(':')
-            .map(|(_, port)| port)
-            .ok_or_else(|| format!("invalid listen address: {}", listen))?
+fn port_open(host: &str, port: u16) -> bool {
+    let addr: SocketAddr = match format!("{}:{}", host, port).parse() {
+        Ok(value) => value,
+        Err(_) => return false,
     };
-    port.parse().map_err(|_| format!("invalid port: {}", port))
+    TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok()
 }
 
 fn service_state() -> String {
-    for name in ["sshkit", "ssh", "sshd"] {
+    let mut states = Vec::new();
+    for name in ["sshkit", "sshkit-api"] {
         let state = Command::new("systemctl")
             .args(["is-active", name])
             .output()
             .ok()
             .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
             .unwrap_or_default();
-        if !state.is_empty() && state != "inactive" {
-            return format!("{}={}", name, state);
-        }
+        states.push(format!(
+            "{}={}",
+            name,
+            if state.is_empty() { "unknown" } else { &state }
+        ));
     }
-    "unknown".to_string()
+    states.join(" ")
 }
 
 fn service_active(name: &str) -> bool {

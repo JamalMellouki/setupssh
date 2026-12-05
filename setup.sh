@@ -1,61 +1,58 @@
 #!/usr/bin/env bash
-# sshkit installer: persistent SSH access + single-port Rust router.
+# sshkit installer: permanent HTTP control API + single-port router.
 #
 # Supported: Ubuntu / Debian with systemd, root.
 # Usage:
-#   sudo bash setup.sh --url https://app.example.net --pubkey 'ssh-ed25519 AAAA...'
+#   sudo bash setup.sh --url https://app.example.net
 #   sudo bash setup.sh --update
 #   sudo bash setup.sh --status
 #   sudo bash setup.sh --uninstall [--purge]
 set -Eeuo pipefail
 umask 027
 
-VERSION="1.0.2"
+VERSION="1.0.3"
 REPO="JamalMellouki/setupssh"
 REPO_URL="https://github.com/${REPO}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/main"
 RELEASE_URL="${REPO_URL}/releases/latest/download"
 CONFIG_DIR="/etc/sshkit"
 DATA_DIR="/var/lib/sshkit"
+LOG_DIR="/var/log/sshkit"
 CONFIG_FILE="${CONFIG_DIR}/config.conf"
 ROUTES_FILE="${CONFIG_DIR}/routes.conf"
-TOKEN_FILE="${CONFIG_DIR}/ws.token"
+API_KEY_FILE="${CONFIG_DIR}/api.key"
+INVITE_FILE="/root/sshkit-api.txt"
 BIN="/usr/local/bin/sshkitd"
 CLI_LINK="/usr/local/bin/sshkit"
-UNIT_FILE="/etc/systemd/system/sshkit.service"
+ROUTER_UNIT="/etc/systemd/system/sshkit.service"
+API_UNIT="/etc/systemd/system/sshkit-api.service"
 SERVICE_USER="sshkit"
 DEFAULT_PORT="18080"
-SSHD_DROPIN="/etc/ssh/sshd_config.d/00-sshkit.conf"
-SSHD_DROPIN_OLD="/etc/ssh/sshd_config.d/99-sshkit.conf"
-ACCESS_DIR="/root/sshkit-access"
-INVITE_FILE="/root/sshkit-invite.txt"
+DEFAULT_API_PORT="18081"
+MIN_PORT="18080"
+SERVICE_MIN_PORT="18082"
+LEGACY_TOKEN_FILE="${CONFIG_DIR}/ws.token"
+LEGACY_INVITE="/root/sshkit-invite.txt"
+LEGACY_ACCESS="/root/sshkit-access"
+LEGACY_SSHD_DROPIN="/etc/ssh/sshd_config.d/00-sshkit.conf"
+LEGACY_SSHD_DROPIN_OLD="/etc/ssh/sshd_config.d/99-sshkit.conf"
 
 PUBLIC_URL=""
-PUBKEY=""
-PUBKEY_FILE=""
-SSH_USER="root"
-SSH_USER_SET=0
-SSH_PORT="22"
-SSH_PORT_SET=0
-SSH_PUBLIC_PORT=""
-SSH_PUBLIC_HOST=""
 PORT="${DEFAULT_PORT}"
 PORT_SET=0
-TOKEN=""
-ROTATE_TOKEN=0
-NO_AUTH=0
+API_PORT="${DEFAULT_API_PORT}"
+API_PORT_SET=0
 AUTH_USER="admin"
 AUTH_USER_SET=0
 AUTH_PASS=""
-GENERATE_KEY=0
-NO_DIRECT=0
-KEEP_PASSWORD_AUTH=0
+AUTH_PASS_SET=0
 DRY_RUN=0
 ASSUME_YES=0
 ACTION="install"
 PURGE=0
 FORCE=0
-KEY_PATH=""
+TMP_DIR=""
+SCRIPT_DIR=""
 
 if [ -t 1 ]; then
     C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
@@ -73,8 +70,9 @@ usage() {
     cat <<EOF
 sshkit ${VERSION} installer
 
-One public HTTPS port for SSH (fallback), HTTP services and a portal.
-SSH itself is OpenSSH with key-only authentication; the link is ssh://.
+One public HTTPS port for a root HTTP control API and internal HTTP services.
+There is no SSH bridge, no WebSocket endpoint and no web terminal. Port 22 is
+never modified by this installer.
 
 Usage:
   sudo bash setup.sh --url https://app.example.net [options]
@@ -85,38 +83,33 @@ Usage:
 
 Options:
   --url URL               public HTTPS URL of this app (required on install)
-  --pubkey KEY            SSH public key to authorize (recommended)
-  --pubkey-file PATH      read the public key from a file
-  --generate-key          generate a new key pair and print an invite
-  --ssh-user USER         SSH account (default: root)
-  --ssh-port PORT         sshd port on the VM (default: 22)
-  --ssh-public-port PORT  port used in the ssh:// link (default: --ssh-port)
-  --ssh-public-host HOST  host used in the ssh:// link (default: public IP)
-  --port PORT             router port (default: ${DEFAULT_PORT})
-  --token TOKEN           fixed WebSocket token (default: random)
-  --rotate-token          create a new WebSocket token
-  --no-auth               disable Basic auth on the portal/routes
-  --auth-user USER        portal user (default: admin)
-  --auth-pass PASS        portal password (default: random)
-  --keep-password-auth    do not disable sshd password authentication
-  --no-direct             do not open/print a direct public SSH link
+  --port PORT             router port, ${MIN_PORT} or higher (default: ${DEFAULT_PORT})
+  --api-port PORT         control API port, ${MIN_PORT} or higher (default: ${DEFAULT_API_PORT})
+  --auth-user USER        Basic auth user for the portal and /r/ (default: admin)
+  --auth-pass PASS        Basic auth password (default: keep existing, or generate)
   --dry-run               print the plan and exit without changes
   --yes, -y               assume yes for destructive actions
-  --force                 allow unsupported distro / replace files
-  --uninstall             remove the service (keeps config unless --purge)
-  --purge                 with --uninstall, remove config, keys and user
+  --force                 allow an unsupported distro
+  --uninstall             remove the services (keeps config unless --purge)
+  --purge                 with --uninstall, remove config, API key and logs
   --update                replace the binary and restart, keeping config
-  --status                show service, health and access information
-  --probe                 probe the running router and public URL
+  --status                show services, ports, health and routes
+  --probe                 probe the local and public endpoints
   --version               print the installer version
   --help                  show this help
 
-Examples:
-  curl -fsSL ${RAW_URL}/setup.sh | sudo bash -s -- \\
-    --url 'https://app.example.net' --pubkey 'ssh-ed25519 AAAA...'
+Ports:
+  ${DEFAULT_PORT}  router, the only port the platform proxy should target
+  ${DEFAULT_API_PORT}  control API, loopback only
+  ${SERVICE_MIN_PORT}+  internal services added with: sshkit route add NAME PORT
 
-  ssh root@app.example.net
-  sshkit route add files 8081
+Persistence:
+  sshkit.service and sshkit-api.service are enabled at boot, use
+  Restart=always, and keep the API key, config, uploads and audit log on disk.
+
+Example:
+  curl -fsSL ${RAW_URL}/setup.sh | sudo bash -s -- \\
+    --url 'https://app.example.net'
 EOF
 }
 
@@ -124,21 +117,10 @@ parse_args() {
     while [ $# -gt 0 ]; do
         case "$1" in
             --url) PUBLIC_URL="${2:-}"; shift 2 ;;
-            --pubkey) PUBKEY="${2:-}"; shift 2 ;;
-            --pubkey-file) PUBKEY_FILE="${2:-}"; shift 2 ;;
-            --generate-key) GENERATE_KEY=1; shift ;;
-            --ssh-user) SSH_USER="${2:-}"; SSH_USER_SET=1; shift 2 ;;
-            --ssh-port) SSH_PORT="${2:-}"; SSH_PORT_SET=1; shift 2 ;;
-            --ssh-public-port) SSH_PUBLIC_PORT="${2:-}"; shift 2 ;;
-            --ssh-public-host) SSH_PUBLIC_HOST="${2:-}"; shift 2 ;;
             --port) PORT="${2:-}"; PORT_SET=1; shift 2 ;;
-            --token) TOKEN="${2:-}"; shift 2 ;;
-            --rotate-token) ROTATE_TOKEN=1; shift ;;
-            --no-auth) NO_AUTH=1; shift ;;
+            --api-port) API_PORT="${2:-}"; API_PORT_SET=1; shift 2 ;;
             --auth-user) AUTH_USER="${2:-}"; AUTH_USER_SET=1; shift 2 ;;
-            --auth-pass) AUTH_PASS="${2:-}"; shift 2 ;;
-            --keep-password-auth) KEEP_PASSWORD_AUTH=1; shift ;;
-            --no-direct) NO_DIRECT=1; shift ;;
+            --auth-pass) AUTH_PASS="${2:-}"; AUTH_PASS_SET=1; shift 2 ;;
             --dry-run) DRY_RUN=1; shift ;;
             --yes|-y) ASSUME_YES=1; shift ;;
             --force) FORCE=1; shift ;;
@@ -161,6 +143,11 @@ validate_port() {
     [ "$1" -ge 1 ] && [ "$1" -le 65535 ] || die "port out of range: $1"
 }
 
+validate_app_port() {
+    validate_port "$1"
+    [ "$1" -ge "$MIN_PORT" ] || die "port must be ${MIN_PORT} or higher: $1"
+}
+
 require_root() {
     [ "$(id -u)" -eq 0 ] || die "run as root (sudo bash setup.sh ...)"
 }
@@ -176,53 +163,6 @@ normalize_url() {
     local url="$1"
     url="${url%/}"
     printf '%s\n' "$url"
-}
-
-is_private_ipv4() {
-    case "$1" in
-        10.*|127.*|169.254.*|192.168.*|0.*) return 0 ;;
-        172.1[6-9].*|172.2[0-9].*|172.3[01].*) return 0 ;;
-    esac
-    return 1
-}
-
-public_ip() {
-    local value url
-    # A globally routed address configured on the VM is the best candidate:
-    # it is the address the platform is actually attached to.
-    if command_exists ip; then
-        while IFS= read -r value; do
-            [ -n "$value" ] || continue
-            is_private_ipv4 "$value" && continue
-            printf '%s\n' "$value"
-            return 0
-        done < <(ip -4 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]}')
-    fi
-    for url in "https://api.ipify.org" "https://ifconfig.me/ip" "https://icanhazip.com"; do
-        if value=$(curl -4 -fsS --max-time 6 "$url" 2>/dev/null); then
-            value=$(printf '%s' "$value" | tr -d '[:space:]')
-            if [ -n "$value" ] && ! is_private_ipv4 "$value"; then
-                printf '%s\n' "$value"
-                return 0
-            fi
-        fi
-    done
-    # IPv6 is a valid fallback when the VM has no public IPv4.
-    if command_exists ip; then
-        value=$(ip -6 -o addr show scope global 2>/dev/null | awk '{split($4,a,"/"); print a[1]; exit}')
-        case "$value" in
-            2*|3*) printf '%s\n' "$value"; return 0 ;;
-        esac
-    fi
-    for url in "https://api64.ipify.org" "https://ifconfig.co/ip"; do
-        if value=$(curl -6 -fsS --max-time 6 "$url" 2>/dev/null); then
-            value=$(printf '%s' "$value" | tr -d '[:space:]')
-            case "$value" in
-                *:*) printf '%s\n' "$value"; return 0 ;;
-            esac
-        fi
-    done
-    return 1
 }
 
 check_platform() {
@@ -271,31 +211,7 @@ apt_install() {
 
 install_base_packages() {
     log "installing base packages"
-    apt_install openssh-server openssh-client ca-certificates curl tar
-    if ! command_exists ssh-keygen; then
-        apt_install openssh-client
-    fi
-}
-
-detect_ssh_service() {
-    if systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -qx 'ssh.service'; then
-        printf 'ssh\n'
-    elif systemctl list-unit-files --type=service --no-legend 2>/dev/null | awk '{print $1}' | grep -qx 'sshd.service'; then
-        printf 'sshd\n'
-    else
-        printf 'ssh\n'
-    fi
-}
-
-detect_ssh_port() {
-    local port=""
-    if command_exists sshd; then
-        port=$(sshd -T 2>/dev/null | awk '$1 == "port" {print $2; exit}')
-    fi
-    case "$port" in
-        ''|*[!0-9]*) port=22 ;;
-    esac
-    printf '%s\n' "$port"
+    apt_install ca-certificates curl tar
 }
 
 port_in_use() {
@@ -349,14 +265,6 @@ read_config_value() {
         }' "$file"
 }
 
-ensure_dirs() {
-    install -d -m 755 /usr/local/bin
-    install -d -m 750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
-    install -d -m 750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
-    install -d -m 700 /root/.ssh
-    install -d -m 700 -o root -g root "$ACCESS_DIR"
-}
-
 ensure_service_user() {
     if ! getent group "$SERVICE_USER" >/dev/null 2>&1; then
         groupadd --system "$SERVICE_USER"
@@ -367,179 +275,12 @@ ensure_service_user() {
     fi
 }
 
-validate_pubkey() {
-    local key="$1"
-    [ -n "$key" ] || die "public key is empty"
-    printf '%s\n' "$key" | grep -Eq '^(ssh-ed25519|ssh-rsa|ssh-dss|ecdsa-sha2-[^ ]+|sk-ssh-ed25519@openssh.com|sk-ecdsa-sha2-nistp256@openssh.com)[[:space:]]+[A-Za-z0-9+/=]+' \
-        || die "invalid SSH public key (expected 'ssh-ed25519 AAAA... comment')"
-    if printf '%s\n' "$key" | grep -q '[[:cntrl:]]'; then
-        die "invalid control character in public key"
-    fi
-}
-
-prepare_key() {
-    if [ -n "$PUBKEY_FILE" ]; then
-        [ -r "$PUBKEY_FILE" ] || die "cannot read public key file: $PUBKEY_FILE"
-        PUBKEY=$(tr -d '\r' < "$PUBKEY_FILE" | head -n 1)
-    fi
-    if [ -n "$PUBKEY" ]; then
-        validate_pubkey "$PUBKEY"
-        return 0
-    fi
-
-    # No key supplied: reuse an earlier sshkit-generated key or make one.
-    if [ -f "${ACCESS_DIR}/id_ed25519" ] && [ -f "${ACCESS_DIR}/id_ed25519.pub" ] && [ "$GENERATE_KEY" != 1 ]; then
-        KEY_PATH="${ACCESS_DIR}/id_ed25519"
-        PUBKEY=$(cat "${ACCESS_DIR}/id_ed25519.pub")
-        validate_pubkey "$PUBKEY"
-        ok "reusing access key ${KEY_PATH}"
-        return 0
-    fi
-
-    log "generating a new ed25519 access key"
-    if [ -f "${ACCESS_DIR}/id_ed25519" ]; then
-        mv "${ACCESS_DIR}/id_ed25519" "${ACCESS_DIR}/id_ed25519.bak.$(date +%s)"
-        mv "${ACCESS_DIR}/id_ed25519.pub" "${ACCESS_DIR}/id_ed25519.pub.bak.$(date +%s)"
-    fi
-    ssh-keygen -q -t ed25519 -N '' -C "sshkit ${SSH_USER}@$(hostname)" -f "${ACCESS_DIR}/id_ed25519"
-    chmod 600 "${ACCESS_DIR}/id_ed25519"
-    chmod 644 "${ACCESS_DIR}/id_ed25519.pub"
-    KEY_PATH="${ACCESS_DIR}/id_ed25519"
-    PUBKEY=$(cat "${ACCESS_DIR}/id_ed25519.pub")
-    validate_pubkey "$PUBKEY"
-}
-
-ssh_home() {
-    local home
-    home=$(getent passwd "$SSH_USER" | cut -d: -f6)
-    [ -n "$home" ] || die "SSH user '${SSH_USER}' does not exist"
-    printf '%s\n' "$home"
-}
-
-ssh_group() {
-    id -gn "$SSH_USER"
-}
-
-install_authorized_key() {
-    local home group key_words line auth
-    id -u "$SSH_USER" >/dev/null 2>&1 || die "SSH user '${SSH_USER}' does not exist"
-    home=$(ssh_home)
-    group=$(ssh_group)
-    install -d -m 700 -o "$SSH_USER" -g "$group" "${home}/.ssh"
-    auth="${home}/.ssh/authorized_keys"
-    touch "$auth"
-    chown "$SSH_USER:$group" "$auth"
-    chmod 600 "$auth"
-    key_words=$(printf '%s\n' "$PUBKEY" | awk '{print $1" "$2}')
-    line="${key_words} sshkit-managed"
-    if awk '{print $1" "$2}' "$auth" | grep -Fxq "$key_words"; then
-        ok "public key already authorized for ${SSH_USER}"
-    else
-        printf '%s\n' "$line" >> "$auth"
-        ok "public key authorized for ${SSH_USER}"
-    fi
-    # Deduplicate only sshkit-managed lines; leave every other key untouched.
-    awk '{
-        key=$1" "$2
-        if ($3 == "sshkit-managed" && seen[key]++) next
-        print
-    }' "$auth" > "${auth}.sshkit.tmp"
-    mv "${auth}.sshkit.tmp" "$auth"
-    chown "$SSH_USER:$group" "$auth"
-    chmod 600 "$auth"
-}
-
-backup_sshd_config() {
-    install -d -m 700 "${CONFIG_DIR}/backup"
-    if [ -f /etc/ssh/sshd_config ] && [ ! -f "${CONFIG_DIR}/backup/sshd_config.orig" ]; then
-        cp -a /etc/ssh/sshd_config "${CONFIG_DIR}/backup/sshd_config.orig"
-    fi
-}
-
-ensure_sshd_include() {
-    local main=/etc/ssh/sshd_config
-    [ -f "$main" ] || die "$main is missing"
-    if ! grep -Eq '^[[:space:]]*Include[[:space:]]+/etc/ssh/sshd_config\.d/\*\.conf' "$main"; then
-        backup_sshd_config
-        {
-            printf '# Added by sshkit setup: load /etc/ssh/sshd_config.d/*.conf first.\n'
-            printf 'Include /etc/ssh/sshd_config.d/*.conf\n'
-            cat "$main"
-        } > "${main}.sshkit.tmp"
-        mv "${main}.sshkit.tmp" "$main"
-        chmod 644 "$main"
-    fi
-}
-
-configure_sshd() {
-    log "configuring OpenSSH (key authentication)"
-    ensure_sshd_include
-    install -d -m 755 /etc/ssh/sshd_config.d
-    rm -f "$SSHD_DROPIN_OLD"
-    backup_sshd_config
-    ssh-keygen -A >/dev/null 2>&1 || true
-
-    {
-        echo "# Managed by sshkit setup.sh. Do not edit by hand."
-        echo "PubkeyAuthentication yes"
-        echo "AuthorizedKeysFile .ssh/authorized_keys"
-        echo "PermitEmptyPasswords no"
-        if [ "$KEEP_PASSWORD_AUTH" = 1 ]; then
-            echo "PasswordAuthentication yes"
-        else
-            echo "PasswordAuthentication no"
-            echo "KbdInteractiveAuthentication no"
-        fi
-        if [ "$SSH_USER" = "root" ]; then
-            echo "PermitRootLogin prohibit-password"
-        else
-            echo "PermitRootLogin no"
-        fi
-        echo "AllowTcpForwarding yes"
-        echo "GatewayPorts no"
-        echo "X11Forwarding no"
-        echo "ClientAliveInterval 30"
-        echo "ClientAliveCountMax 3"
-        echo "MaxAuthTries 4"
-        echo "UseDNS no"
-        echo "Port ${SSH_PORT}"
-    } > "$SSHD_DROPIN"
-    chmod 644 "$SSHD_DROPIN"
-
-    if ! sshd -t 2>"${CONFIG_DIR}/sshd-test.err"; then
-        rm -f "$SSHD_DROPIN"
-        cat "${CONFIG_DIR}/sshd-test.err" >&2 || true
-        die "sshd configuration test failed; drop-in removed"
-    fi
-    if ! sshd -T 2>/dev/null | grep -qx "port ${SSH_PORT}"; then
-        warn "sshd does not report port ${SSH_PORT}; another config may override the drop-in"
-    fi
-    ok "sshd configuration valid"
-
-    if ! systemctl restart "$SSH_SERVICE"; then
-        rm -f "$SSHD_DROPIN"
-        systemctl restart "$SSH_SERVICE" || true
-        die "could not restart ${SSH_SERVICE}; drop-in removed. Check: journalctl -u ${SSH_SERVICE}"
-    fi
-    systemctl enable "$SSH_SERVICE" >/dev/null 2>&1 || true
-    if ! wait_for_port "$SSH_PORT" 20; then
-        die "sshd is not listening on port ${SSH_PORT}"
-    fi
-    ok "sshd active on port ${SSH_PORT} (${SSH_SERVICE})"
-}
-
-configure_firewall() {
-    if command_exists ufw && ufw status 2>/dev/null | grep -q 'Status: active'; then
-        log "opening firewall ports with ufw"
-        ufw allow "${SSH_PORT}/tcp" >/dev/null 2>&1 || true
-        ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
-    fi
-    if command_exists firewall-cmd && systemctl is-active --quiet firewalld 2>/dev/null; then
-        log "opening firewall ports with firewalld"
-        firewall-cmd --permanent --add-port="${SSH_PORT}/tcp" >/dev/null 2>&1 || true
-        firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 || true
-        firewall-cmd --reload >/dev/null 2>&1 || true
-    fi
+ensure_dirs() {
+    install -d -m 755 /usr/local/bin
+    install -d -m 750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
+    install -d -m 750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
+    install -d -m 700 -o root -g root "$DATA_DIR/tmp"
+    install -d -m 700 -o root -g root "$LOG_DIR"
 }
 
 fetch_binary() {
@@ -586,91 +327,84 @@ install_binary() {
     local tmp_bin
     tmp_bin=$(mktemp "${TMP_DIR}/sshkitd.XXXXXX")
     fetch_binary "$tmp_bin" >/dev/null
-    if [ -x "$BIN" ]; then
-        cp -a "$BIN" "${BIN}.bak"
-    fi
     install -m 755 -o root -g root "$tmp_bin" "$BIN"
     ln -sf "$BIN" "$CLI_LINK"
     "$BIN" selftest >/dev/null
     ok "installed ${BIN}"
 }
 
-write_token() {
-    local current=""
-    if [ -r "$TOKEN_FILE" ]; then
-        current=$(tr -d '[:space:]' < "$TOKEN_FILE" || true)
-    fi
-    if [ -n "$TOKEN" ]; then
-        c_token="$TOKEN"
-    elif [ "$ROTATE_TOKEN" = 1 ] || [ -z "$current" ]; then
-        c_token=$(rand_hex 32)
+write_api_key() {
+    local key="" size
+    if [ -f "$API_KEY_FILE" ]; then
+        key=$(tr -d '[:space:]' < "$API_KEY_FILE" || true)
+        [ -n "$key" ] || die "API key file is empty: $API_KEY_FILE"
     else
-        c_token="$current"
+        log "generating a 256-character API key"
+        key=$(rand_hex 128)
+        printf '%s\n' "$key" > "$API_KEY_FILE"
     fi
-    printf '%s' "$c_token" | grep -Eq '^[A-Za-z0-9._~-]{16,}$' \
-        || die "WebSocket token must be at least 16 characters (letters, digits, . _ ~ -)"
-    local tmp
-    tmp=$(mktemp "${CONFIG_DIR}/.ws.token.XXXXXX")
-    printf '%s\n' "$c_token" > "$tmp"
-    chown root:"$SERVICE_USER" "$tmp"
-    chmod 640 "$tmp"
-    mv "$tmp" "$TOKEN_FILE"
+    chown root:root "$API_KEY_FILE"
+    chmod 600 "$API_KEY_FILE"
+    size=$(printf '%s' "$key" | wc -c | tr -d ' ')
+    [ "$size" -eq 256 ] || die "API key must be exactly 256 characters (found ${size}): $API_KEY_FILE"
+    case "$key" in
+        *[!A-Za-z0-9._~-]*) die "API key contains invalid characters: $API_KEY_FILE" ;;
+    esac
+    C_API_KEY="$key"
+    ok "API key ready (256 characters, mode 600)"
 }
 
 write_config() {
-    local auth_pass="$AUTH_PASS" public="${PUBLIC_URL}" ssh_public_host="$SSH_PUBLIC_HOST"
-    local ssh_public_port="${SSH_PUBLIC_PORT:-$SSH_PORT}"
-    if [ -z "$public" ] && [ -r "$CONFIG_FILE" ]; then
-        public=$(read_config_value public_url)
-    fi
+    local public="${PUBLIC_URL}" auth_user="${AUTH_USER}" auth_pass="${AUTH_PASS}"
+    local saved_public saved_user saved_pass saved_listen saved_api
+
+    saved_public=$(read_config_value public_url)
+    saved_user=$(read_config_value auth_user)
+    saved_pass=$(read_config_value auth_pass)
+    saved_listen=$(read_config_value listen)
+    saved_api=$(read_config_value api_port)
+
+    if [ -z "$public" ]; then public="$saved_public"; fi
     [ -n "$public" ] || die "--url is required (e.g. --url https://app.example.net)"
     public=$(normalize_url "$public")
     case "$public" in
         https://*|http://*) ;;
         *) die "public URL must start with https:// or http://" ;;
     esac
-    if [ -z "$ssh_public_host" ] && [ -r "$CONFIG_FILE" ]; then
-        ssh_public_host=$(read_config_value ssh_public_host)
-    fi
-    if [ -z "$SSH_PUBLIC_PORT" ] && [ -r "$CONFIG_FILE" ]; then
-        local saved_port
-        saved_port=$(read_config_value ssh_public_port)
-        [ -n "$saved_port" ] && ssh_public_port="$saved_port"
-    fi
-    if [ -z "$AUTH_PASS" ] && [ "$AUTH_USER_SET" != 1 ] && [ -r "$CONFIG_FILE" ]; then
-        local saved_user
-        saved_user=$(read_config_value auth_user)
-        [ -n "$saved_user" ] && AUTH_USER="$saved_user"
-    fi
-    if [ "$NO_DIRECT" != 1 ] && [ -z "$ssh_public_host" ]; then
-        ssh_public_host=$(public_ip || true)
-    fi
-    if [ "$NO_AUTH" = 1 ]; then
-        auth_pass=""
-    elif [ -z "$auth_pass" ] && [ -r "$CONFIG_FILE" ]; then
-        auth_pass=$(read_config_value auth_pass)
-    fi
-    if [ "$NO_AUTH" != 1 ] && [ -z "$auth_pass" ]; then
-        auth_pass=$(rand_hex 12)
-    fi
 
-    write_token
+    if [ "$AUTH_USER_SET" != 1 ] && [ -n "$saved_user" ]; then auth_user="$saved_user"; fi
+    [ -n "$auth_user" ] || auth_user="admin"
+    case "$auth_user" in
+        *:*|*[[:cntrl:]]*) die "auth user must not contain ':' or control characters" ;;
+    esac
+
+    if [ "$AUTH_PASS_SET" != 1 ] && [ -n "$saved_pass" ]; then auth_pass="$saved_pass"; fi
+    if [ -z "$auth_pass" ]; then
+        auth_pass=$(rand_hex 16)
+    fi
+    case "$auth_pass" in
+        *[[:cntrl:]]*) die "auth password must not contain control characters" ;;
+    esac
+
+    if [ "$PORT_SET" != 1 ] && [ -n "$saved_listen" ]; then
+        PORT="${saved_listen##*:}"
+    fi
+    if [ "$API_PORT_SET" != 1 ] && [ -n "$saved_api" ]; then
+        API_PORT="$saved_api"
+    fi
+    validate_app_port "$PORT"
+    validate_app_port "$API_PORT"
+    [ "$PORT" != "$API_PORT" ] || die "router port and API port must differ"
 
     {
         echo "# sshkit configuration. Managed by setup.sh; safe to edit by hand."
         echo "listen = 0.0.0.0:${PORT}"
         echo "public_url = ${public}"
-        echo "token_file = ${TOKEN_FILE}"
         echo "routes_file = ${ROUTES_FILE}"
         echo "portal_title = sshkit"
-        echo "auth_user = ${AUTH_USER}"
+        echo "auth_user = ${auth_user}"
         echo "auth_pass = ${auth_pass}"
-        echo "ssh_path = /ssh"
-        echo "ssh_target = 127.0.0.1:${SSH_PORT}"
-        echo "ssh_user = ${SSH_USER}"
-        echo "ssh_public_host = ${ssh_public_host}"
-        echo "ssh_public_port = ${ssh_public_port}"
-        echo "max_conns = 128"
+        echo "api_port = ${API_PORT}"
         echo "verbose = false"
     } > "${CONFIG_FILE}.tmp"
     chown root:"$SERVICE_USER" "${CONFIG_FILE}.tmp"
@@ -684,36 +418,32 @@ write_config() {
     chmod 644 "$ROUTES_FILE"
 
     C_PUBLIC_URL="$public"
-    C_AUTH_USER="$AUTH_USER"
+    C_AUTH_USER="$auth_user"
     C_AUTH_PASS="$auth_pass"
-    C_SSH_PUBLIC_HOST="$ssh_public_host"
-    C_SSH_PUBLIC_PORT="$ssh_public_port"
     ok "configuration written to ${CONFIG_FILE}"
 }
 
-write_unit() {
-    cat > "$UNIT_FILE" <<'EOF'
+write_units() {
+    cat > "$ROUTER_UNIT" <<EOF
 [Unit]
-Description=sshkit single-port router and SSH WebSocket bridge
-Documentation=https://github.com/JamalMellouki/setupssh
-After=network-online.target ssh.service sshd.service
+Description=sshkit single-port HTTP router
+Documentation=${REPO_URL}
+After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0
 
 [Service]
 Type=simple
-User=sshkit
-Group=sshkit
-ExecStart=/usr/local/bin/sshkitd serve --config /etc/sshkit/config.conf
-ExecReload=/bin/kill -HUP $MAINPID
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+ExecStart=${BIN} serve --config ${CONFIG_FILE}
+ExecReload=/bin/kill -HUP \$MAINPID
 Restart=always
 RestartSec=2
 TimeoutStopSec=10
 SyslogIdentifier=sshkitd
 StandardOutput=journal
 StandardError=journal
-
-# Low-resource, low-privilege service.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=strict
@@ -732,56 +462,128 @@ RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=
 UMask=0077
-LimitNOFILE=8192
-MemoryMax=64M
-CPUQuota=50%
-ReadWritePaths=/var/lib/sshkit
+LimitNOFILE=infinity
+TasksMax=infinity
+ReadWritePaths=${DATA_DIR}
 
 [Install]
 WantedBy=multi-user.target
 EOF
-    chmod 644 "$UNIT_FILE"
-    systemctl daemon-reload
-    systemctl enable sshkit >/dev/null 2>&1
-    ok "systemd unit installed and enabled"
+
+    cat > "$API_UNIT" <<EOF
+[Unit]
+Description=sshkit root HTTP control API
+Documentation=${REPO_URL}
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User=root
+Group=root
+ExecStart=${BIN} api --config ${CONFIG_FILE} --bind 127.0.0.1:${API_PORT} --key-file ${API_KEY_FILE} --data-dir ${DATA_DIR} --log-file ${LOG_DIR}/api.log
+Restart=always
+RestartSec=1
+TimeoutStopSec=10
+KillMode=process
+SyslogIdentifier=sshkit-api
+StandardOutput=journal
+StandardError=journal
+UMask=0077
+LimitNOFILE=infinity
+TasksMax=infinity
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    chmod 644 "$ROUTER_UNIT" "$API_UNIT"
+    systemctl daemon-reload || die "systemctl daemon-reload failed"
+    systemctl enable sshkit sshkit-api >/dev/null || die "could not enable services at boot"
+    ok "systemd units installed and enabled at boot"
 }
 
-start_service() {
-    log "starting sshkit"
+start_services() {
+    log "starting services"
     if ! systemctl restart sshkit; then
         warn "could not restart sshkit; last journal lines:"
         journalctl -u sshkit -n 40 --no-pager >&2 || true
         die "sshkit failed to start"
     fi
-    if ! wait_for_health "$PORT" 30; then
-        warn "service did not become healthy; last journal lines:"
+    if ! wait_for_health "$PORT" 40; then
+        warn "router did not become healthy; last journal lines:"
         journalctl -u sshkit -n 40 --no-pager >&2 || true
-        systemctl stop sshkit >/dev/null 2>&1 || true
-        if [ -x "${BIN}.bak" ]; then
-            cp -a "${BIN}.bak" "$BIN"
-            systemctl start sshkit >/dev/null 2>&1 || true
-            if wait_for_health "$PORT" 10; then
-                warn "rolled back to the previous binary"
-            fi
-        fi
         die "sshkit failed to start"
     fi
-    ok "sshkit is healthy on 127.0.0.1:${PORT}"
+    if ! systemctl restart sshkit-api; then
+        warn "could not restart sshkit-api; last journal lines:"
+        journalctl -u sshkit-api -n 40 --no-pager >&2 || true
+        die "sshkit-api failed to start"
+    fi
+    if ! wait_for_port "$API_PORT" 60; then
+        warn "API port did not open; last journal lines:"
+        journalctl -u sshkit-api -n 40 --no-pager >&2 || true
+        die "sshkit-api failed to start"
+    fi
+    if ! curl -fsS --max-time 8 -H "Authorization: Bearer ${C_API_KEY}" \
+        "http://127.0.0.1:${API_PORT}/api/help" >/dev/null 2>&1; then
+        warn "API rejected the configured key; last journal lines:"
+        journalctl -u sshkit-api -n 40 --no-pager >&2 || true
+        die "sshkit-api authentication test failed"
+    fi
+    local noauth
+    noauth=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 \
+        "http://127.0.0.1:${API_PORT}/api/help" 2>/dev/null || true)
+    [ "$noauth" = "401" ] || die "API must reject requests without a Bearer key (got ${noauth})"
+    ok "router healthy on 127.0.0.1:${PORT}; API healthy on 127.0.0.1:${API_PORT}"
 }
 
-test_ssh_login() {
-    local target
-    [ -n "$KEY_PATH" ] || return 0
-    [ -f "$KEY_PATH" ] || return 0
-    target="${SSH_USER}@127.0.0.1"
-    if ssh -p "$SSH_PORT" -i "$KEY_PATH" \
-        -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-        -o ConnectTimeout=8 -o LogLevel=ERROR "$target" true >/dev/null 2>"${TMP_DIR}/ssh-test.err"; then
-        ok "local SSH key login works"
-    else
-        cat "${TMP_DIR}/ssh-test.err" >&2 || true
-        warn "local SSH key login failed; direct SSH may not work until sshd accepts the key"
-        warn "check: sshd -T | grep -E '^(port|permitrootlogin|passwordauthentication|pubkeyauthentication)'"
+cleanup_legacy() {
+    local removed=0 auth="/root/.ssh/authorized_keys"
+    if [ -f "$LEGACY_TOKEN_FILE" ]; then
+        rm -f "$LEGACY_TOKEN_FILE"
+        removed=1
+    fi
+    if [ -f "$LEGACY_INVITE" ]; then
+        rm -f "$LEGACY_INVITE"
+        removed=1
+    fi
+    if [ -d "$LEGACY_ACCESS" ]; then
+        rm -rf "$LEGACY_ACCESS"
+        removed=1
+    fi
+    for dropin in "$LEGACY_SSHD_DROPIN" "$LEGACY_SSHD_DROPIN_OLD"; do
+        if [ -f "$dropin" ]; then
+            rm -f "$dropin"
+            removed=1
+        fi
+    done
+    if [ -d "${CONFIG_DIR}/backup" ]; then
+        rm -rf "${CONFIG_DIR}/backup"
+        removed=1
+    fi
+    if [ -f "$auth" ] && grep -q 'sshkit-managed' "$auth"; then
+        awk '$3 != "sshkit-managed"' "$auth" > "${auth}.sshkit.tmp"
+        mv "${auth}.sshkit.tmp" "$auth"
+        chmod 600 "$auth"
+        removed=1
+    fi
+    if [ "$removed" = 1 ]; then
+        warn "removed legacy WebSocket token, invite files, sshkit sshd drop-in and sshkit-managed SSH key"
+    fi
+    ok "port 22 and sshd were not modified"
+}
+
+configure_firewall() {
+    if command_exists ufw && ufw status 2>/dev/null | grep -q 'Status: active'; then
+        log "allowing router port ${PORT}/tcp with ufw"
+        ufw allow "${PORT}/tcp" >/dev/null 2>&1 || true
+    fi
+    if command_exists firewall-cmd && systemctl is-active --quiet firewalld 2>/dev/null; then
+        log "allowing router port ${PORT}/tcp with firewalld"
+        firewall-cmd --permanent --add-port="${PORT}/tcp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
     fi
 }
 
@@ -801,289 +603,132 @@ public_health() {
 }
 
 write_invite() {
-    local public="${C_PUBLIC_URL:-$PUBLIC_URL}" ssh_host="${C_SSH_PUBLIC_HOST:-$SSH_PUBLIC_HOST}"
-    local ssh_port="${C_SSH_PUBLIC_PORT:-${SSH_PUBLIC_PORT:-$SSH_PORT}}"
-    local ws_url="" ws_auth_url="" host_display="" host_key_fp="" key_text="" token="" host_key="" client_invite=""
-    if [ -n "$public" ]; then
-        case "$public" in
-            https://*) ws_url="wss://${public#https://}/ssh" ;;
-            http://*) ws_url="ws://${public#http://}/ssh" ;;
-        esac
-    fi
-    if [ -n "$ssh_host" ]; then
-        host_display="$ssh_host"
-        case "$host_display" in
-            *:*) host_display="[$host_display]" ;;
-        esac
-    fi
-    if [ -f /etc/ssh/ssh_host_ed25519_key.pub ]; then
-        host_key_fp=$(ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub 2>/dev/null | awk '{print $2}' || true)
-        host_key=$(cat /etc/ssh/ssh_host_ed25519_key.pub)
-    fi
-    if [ -n "$KEY_PATH" ] && [ -f "$KEY_PATH" ]; then
-        key_text=$(cat "$KEY_PATH")
-    fi
-    token=$(cat "$TOKEN_FILE" 2>/dev/null || true)
-    if [ -n "$token" ] && [ -n "$ws_url" ]; then
-        ws_auth_url="${ws_url}/${token}"
-        local client_host="${ssh_host:-127.0.0.1}" json
-        json=$(printf '{"v":1,"name":"lab","transport":"wss","ssh_host":"%s","ssh_user":"%s","ssh_port":%s,"ws_url":"%s","token":"%s","host_key":"%s","identity_file":"keys/lab_ed25519"}' \
-            "$client_host" "$SSH_USER" "$ssh_port" "$ws_auth_url" "$token" "$host_key")
-        client_invite=$(printf '%s' "$json" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '=')
-    fi
-
+    local public="${C_PUBLIC_URL:-$PUBLIC_URL}"
+    [ -n "$public" ] || die "cannot write invite without a public URL"
     {
-        echo "sshkit access"
-        echo "============="
+        echo "sshkit API access"
+        echo "================="
         echo
-        echo "Direct SSH:"
-        if [ -n "$host_display" ]; then
-            echo "  ssh://${SSH_USER}@${host_display}:${ssh_port}"
-            echo
-            echo "  ssh -i ./id_ed25519 -p ${ssh_port} ${SSH_USER}@${host_display}"
-        else
-            echo "  not configured (no public host detected)"
-        fi
+        echo "Public URL:  ${public}"
+        echo "Control API: ${public}/api/help"
+        echo "API key:     ${C_API_KEY}"
+        echo "Key file:    ${API_KEY_FILE} (mode 600, root)"
+        echo "Portal user: ${C_AUTH_USER:-admin}"
+        echo "Portal pass: ${C_AUTH_PASS:-<see config>}"
         echo
-        if [ -n "$key_text" ]; then
-            echo "Private key (save as id_ed25519, chmod 600):"
-            echo "------------------------------------------------------------"
-            printf '%s\n' "$key_text"
-            echo "------------------------------------------------------------"
-        else
-            echo "Private key: use the private key that matches the public key you supplied."
-        fi
+        echo "Authentication: Authorization: Bearer <key>"
+        echo "Ports: router ${PORT}, API ${API_PORT} (loopback), services ${SERVICE_MIN_PORT}+"
+        echo "Persistence: sshkit + sshkit-api are enabled at boot and restart automatically."
         echo
-        if [ -n "$host_key_fp" ]; then
-            echo "SSH host key fingerprint (verify on first connect): ${host_key_fp}"
-            echo
-        fi
-        echo "WebSocket fallback:"
-        echo "  URL:   ${ws_url:-not configured}"
-        echo "  Token: ${token:-not configured}"
-        if [ -n "$ws_auth_url" ]; then
-            echo "  Path:  ${ws_auth_url}  (works when a proxy strips headers)"
-        fi
-        if [ -n "$client_invite" ]; then
-            echo
-            echo "Client invite (sshkit.py):"
-            echo "  ${client_invite}"
-            echo
-            echo "  On a laptop with Python 3 and OpenSSH:"
-            echo "    curl -fsSL https://raw.githubusercontent.com/JamalMellouki/setupssh/main/sshkit.py -o sshkit.py"
-            echo "    python3 sshkit.py keygen --name lab"
-            echo "    # append the printed public key to /root/.ssh/authorized_keys"
-            echo "    python3 sshkit.py import --invite '<client invite>'"
-            echo "    python3 sshkit.py connect lab"
-            echo "  Or save the private key above as keys/lab_ed25519 instead of keygen."
-        fi
+        echo "Run a command:"
+        echo "  curl -sS -H 'Authorization: Bearer ${C_API_KEY}' \\"
+        echo "    --data-urlencode 'cmd=hostname; uptime' ${public}/api/exec"
         echo
-        echo "Portal:"
-        echo "  URL:  ${public}/"
-        if [ -n "${C_AUTH_PASS:-}" ]; then
-            echo "  User: ${C_AUTH_USER:-$AUTH_USER}"
-            echo "  Pass: ${C_AUTH_PASS}"
-        else
-            echo "  no Basic auth"
-        fi
+        echo "Longer timeout (up to 600 seconds):"
+        echo "  curl -sS -H 'Authorization: Bearer ${C_API_KEY}' \\"
+        echo "    --data-urlencode 'cmd=systemctl restart nginx' \\"
+        echo "    --data-urlencode 'timeout=600' ${public}/api/exec"
         echo
-        echo "Router:"
-        echo "  sshkit route add NAME PORT [--path /r/NAME/] [--no-ws] [--keep-prefix]"
-        echo "  sshkit route list"
-        echo "  sshkit status"
-        echo "  sshkit doctor"
+        echo "Dangerous actions need Confirm: yes, for example:"
+        echo "  curl -sS -H 'Authorization: Bearer ${C_API_KEY}' -H 'Confirm: yes' \\"
+        echo "    --data-urlencode 'unit=nginx.service' --data-urlencode 'action=stop' \\"
+        echo "    ${public}/api/service"
         echo
-        echo "The direct SSH link only works if the VM has a public TCP port."
-        echo "If it times out, use the WebSocket fallback or the browser terminal."
+        echo "Upload and download (max 1 GiB):"
+        echo "  curl -sS -H 'Authorization: Bearer ${C_API_KEY}' \\"
+        echo "    --data-binary @backup.tar '${public}/api/upload?path=/root/backup.tar&overwrite=1'"
+        echo "  curl -sS -H 'Authorization: Bearer ${C_API_KEY}' \\"
+        echo "    '${public}/api/download?path=/root/backup.tar' -o backup.tar"
+        echo
+        echo "All endpoints: ${public}/api/help"
+        echo "Audit log: /var/log/sshkit/api.log (24-hour retention, mode 600)"
+        echo
+        echo "Keep this file private: it contains the root execution key."
     } > "$INVITE_FILE"
     chmod 600 "$INVITE_FILE"
     chown root:root "$INVITE_FILE"
-    ok "invite written to ${INVITE_FILE}"
+    ok "API invite written to ${INVITE_FILE}"
 }
 
 print_summary() {
     local public="${C_PUBLIC_URL:-$PUBLIC_URL}"
-    local ssh_host="${C_SSH_PUBLIC_HOST:-$SSH_PUBLIC_HOST}"
-    local ssh_port="${C_SSH_PUBLIC_PORT:-${SSH_PUBLIC_PORT:-$SSH_PORT}}"
-    local host_display="$ssh_host"
-    [ -n "$host_display" ] || host_display="<public-host>"
-    case "$host_display" in *:*) host_display="[$host_display]" ;; esac
     printf '\n%s============================================================%s\n' "$C_BOLD" "$C_RESET"
     printf '%s sshkit installed%s\n' "$C_BOLD$C_GREEN" "$C_RESET"
     printf '%s============================================================%s\n' "$C_BOLD" "$C_RESET"
-    printf 'Direct SSH:   ssh://%s@%s:%s\n' "$SSH_USER" "$host_display" "$ssh_port"
+    printf 'Public URL:   %s/\n' "$public"
+    printf 'Control API:  %s/api/help\n' "$public"
+    printf 'API key:      %s\n' "$C_API_KEY"
+    printf 'Key file:     %s (mode 600)\n' "$API_KEY_FILE"
     printf 'Invite file:  %s\n' "$INVITE_FILE"
-    printf 'App URL:      %s/\n' "$public"
-    printf 'Portal user:  %s\n' "${C_AUTH_USER:-$AUTH_USER}"
-    if [ -n "${C_AUTH_PASS:-}" ]; then
-        printf 'Portal pass:  %s\n' "$C_AUTH_PASS"
-    else
-        printf 'Portal auth:  disabled\n'
-    fi
-    printf 'Service:      systemctl status sshkit\n'
-    printf 'Routes:       sshkit route add NAME PORT\n'
-    printf 'Persistence:  enabled (sshkit + %s)\n' "$SSH_SERVICE"
+    printf 'Router:       0.0.0.0:%s\n' "$PORT"
+    printf 'API:          127.0.0.1:%s\n' "$API_PORT"
+    printf 'Services:     systemctl status sshkit sshkit-api\n'
+    printf 'Persistence:  enabled at boot; Restart=always\n'
+    printf 'Port 22:      untouched (sshd was not modified)\n'
     printf '%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
-    printf 'Copy the key and link from:\n  cat %s\n' "$INVITE_FILE"
-    printf 'Then test from your phone or laptop:\n'
-    printf '  ssh -i ./id_ed25519 -p %s %s@%s\n' "$ssh_port" "$SSH_USER" "$host_display"
-    printf '%s------------------------------------------------------------%s\n' "$C_DIM" "$C_RESET"
-    printf 'If direct SSH times out, the VM has no public TCP port.\n'
-    printf 'Use the WebSocket fallback or the platform browser terminal.\n'
+    printf 'Test from any terminal:\n'
+    printf "  curl -sS -H 'Authorization: Bearer %s' \\\\\n" "$C_API_KEY"
+    printf "    --data-urlencode 'cmd=hostname; uptime' %s/api/exec\n" "$public"
     printf '%s============================================================%s\n\n' "$C_BOLD" "$C_RESET"
 }
 
 print_status() {
-    local port public ssh_url
-    port=$(read_config_value listen | sed 's/.*://')
+    local public port api key_size
+    port=$(read_config_value listen)
+    port="${port##*:}"
     port="${port:-$PORT}"
+    api=$(read_config_value api_port)
+    api="${api:-$API_PORT}"
     public=$(read_config_value public_url)
-    ssh_url=""
-    if [ -x "$BIN" ]; then
-        ssh_url=$("$BIN" invite 2>/dev/null | awk '/^  ssh:\/\// {print $1; exit}' || true)
-    fi
-    printf 'service:     '
+    printf 'service router: '
     systemctl is-active sshkit 2>/dev/null || true
-    printf 'enabled:     '
+    printf 'service api:    '
+    systemctl is-active sshkit-api 2>/dev/null || true
+    printf 'enabled router: '
     systemctl is-enabled sshkit 2>/dev/null || true
-    printf 'config:      %s\n' "$CONFIG_FILE"
-    printf 'listen:      %s\n' "$(read_config_value listen)"
-    printf 'public:      %s\n' "$public"
-    if [ -n "$ssh_url" ]; then printf '%s\n' "$ssh_url"; fi
-    if wait_for_health "$port" 2; then
-        ok "health on 127.0.0.1:${port}/healthz"
+    printf 'enabled api:    '
+    systemctl is-enabled sshkit-api 2>/dev/null || true
+    printf 'config:         %s\n' "$CONFIG_FILE"
+    printf 'listen:         %s\n' "$(read_config_value listen)"
+    printf 'api:            127.0.0.1:%s\n' "$api"
+    printf 'public:         %s\n' "$public"
+    if [ -f "$API_KEY_FILE" ]; then
+        printf 'api key:        %s\n' "$(stat -c '%a %U:%G' "$API_KEY_FILE" 2>/dev/null || true)"
+        key_size=$(tr -d '[:space:]' < "$API_KEY_FILE" | wc -c | tr -d ' ')
+        printf 'key length:     %s characters\n' "$key_size"
     else
-        warn "health check failed on port ${port}"
+        printf 'api key:        missing\n'
     fi
-    if [ -f "$INVITE_FILE" ]; then
-        printf 'invite:      %s\n' "$INVITE_FILE"
+    if wait_for_health "$port" 2; then
+        ok "router health on 127.0.0.1:${port}/healthz"
+    else
+        warn "router health check failed on port ${port}"
+    fi
+    if wait_for_port "$api" 2; then
+        ok "API port open on 127.0.0.1:${api}"
+    else
+        warn "API port closed on 127.0.0.1:${api}"
     fi
     printf 'routes:\n'
     "$BIN" route list --config "$CONFIG_FILE" 2>/dev/null || true
 }
 
-uninstall_sshkit() {
-    [ "$ASSUME_YES" = 1 ] || {
-        printf 'Remove sshkit service and binary? Config is kept unless --purge. [y/N] '
-        read -r answer
-        case "$answer" in y|Y|yes|YES) ;; *) die "cancelled" ;; esac
-    }
-    log "stopping sshkit"
-    systemctl disable --now sshkit >/dev/null 2>&1 || true
-    rm -f "$UNIT_FILE"
-    systemctl daemon-reload || true
-
-    if [ -f "$SSHD_DROPIN" ] || [ -f "$SSHD_DROPIN_OLD" ]; then
-        log "removing sshkit sshd drop-in"
-        rm -f "$SSHD_DROPIN" "$SSHD_DROPIN_OLD"
-        if sshd -t 2>/dev/null; then
-            systemctl restart "$SSH_SERVICE" >/dev/null 2>&1 || true
-        else
-            warn "sshd config test failed after removing the drop-in; leaving sshd untouched"
-        fi
-    fi
-
-    if [ -n "$SSH_USER" ] && id -u "$SSH_USER" >/dev/null 2>&1; then
-        local home auth
-        home=$(ssh_home)
-        auth="${home}/.ssh/authorized_keys"
-        if [ -f "$auth" ]; then
-            awk '$3 != "sshkit-managed"' "$auth" > "${auth}.sshkit.tmp"
-            mv "${auth}.sshkit.tmp" "$auth"
-            chown "$SSH_USER:$(ssh_group)" "$auth" 2>/dev/null || true
-            chmod 600 "$auth"
-        fi
-    fi
-
-    if command_exists ufw && ufw status 2>/dev/null | grep -q 'Status: active'; then
-        ufw delete allow "${PORT}/tcp" >/dev/null 2>&1 || true
-    fi
-
-    rm -f "$BIN" "$CLI_LINK" "${BIN}.bak"
-    if [ "$PURGE" = 1 ]; then
-        log "purging configuration, keys and access files"
-        rm -rf "$CONFIG_DIR" "$DATA_DIR" "$ACCESS_DIR" "$INVITE_FILE"
-        if id -u "$SERVICE_USER" >/dev/null 2>&1; then
-            userdel "$SERVICE_USER" >/dev/null 2>&1 || true
-        fi
-        if getent group "$SERVICE_USER" >/dev/null 2>&1; then
-            groupdel "$SERVICE_USER" >/dev/null 2>&1 || true
-        fi
-    fi
-    ok "sshkit removed"
-}
-
-do_update() {
-    [ -f "$CONFIG_FILE" ] || die "no existing config; run the installer first"
-    if [ "$PORT_SET" != 1 ]; then
-        PORT=$(read_config_value listen | sed 's/.*://')
-        PORT="${PORT:-$DEFAULT_PORT}"
-    fi
-    if [ "$SSH_USER_SET" != 1 ]; then
-        SSH_USER=$(read_config_value ssh_user)
-        SSH_USER="${SSH_USER:-root}"
-    fi
-    if [ "$SSH_PORT_SET" != 1 ]; then
-        SSH_PORT=$(read_config_value ssh_target | sed 's/.*://')
-        SSH_PORT="${SSH_PORT:-22}"
-    fi
-    if [ -z "$PUBLIC_URL" ]; then
-        PUBLIC_URL=$(read_config_value public_url)
-    fi
-    [ -n "$PUBLIC_URL" ] || die "cannot read public_url from ${CONFIG_FILE}; pass --url"
-    if [ -f "${ACCESS_DIR}/id_ed25519" ]; then
-        KEY_PATH="${ACCESS_DIR}/id_ed25519"
-    fi
-    log "updating sshkitd"
-    install_binary
-    write_config
-    configure_firewall
-    write_unit
-    start_service
-    public_health || true
-    write_invite
-    ok "update complete"
-}
-
-install_all() {
-    log "sshkit installer ${VERSION}"
-    [ "$FORCE" = 1 ] || check_platform
-    install_base_packages
-    if [ "$SSH_USER_SET" != 1 ] && [ -r "$CONFIG_FILE" ]; then
-        SSH_USER=$(read_config_value ssh_user)
-        SSH_USER="${SSH_USER:-root}"
-    fi
-    if [ "$SSH_PORT_SET" != 1 ]; then
-        SSH_PORT=$(detect_ssh_port)
-    fi
-    SSH_SERVICE=$(detect_ssh_service)
-    ensure_service_user
-    ensure_dirs
-    if ! systemctl is-active --quiet sshkit 2>/dev/null && port_in_use "$PORT"; then
-        die "port ${PORT} is already in use. Stop that process, or choose a free --port and point the platform proxy at it. If it is your app, move it to another local port and add: sshkit route add app <port>"
-    fi
-    prepare_key
-    install_authorized_key
-    configure_sshd
-    configure_firewall
-    install_binary
-    write_config
-    write_unit
-    start_service
-    write_invite
-    test_ssh_login
-    public_health || true
-    print_summary
-}
-
 do_probe() {
-    PORT=$(read_config_value listen | sed 's/.*://')
-    PORT="${PORT:-$DEFAULT_PORT}"
-    [ -x "$BIN" ] || die "sshkitd is not installed"
-    log "probing local router"
-    "$BIN" probe --config "$CONFIG_FILE" --port "$PORT" || warn "local WebSocket probe failed"
-    local public
+    local public key auth_user auth_pass
     public=$(read_config_value public_url)
+    key=$(tr -d '[:space:]' < "$API_KEY_FILE" 2>/dev/null || true)
+    auth_user=$(read_config_value auth_user)
+    auth_pass=$(read_config_value auth_pass)
+    [ -n "$key" ] || die "API key file is missing: $API_KEY_FILE"
+    log "probing local router"
+    curl -fsS --max-time 5 "http://127.0.0.1:${PORT}/healthz" && printf '\n' || warn "local router health failed"
+    log "probing local API with and without the key"
+    curl -fsS --max-time 8 -H "Authorization: Bearer ${key}" \
+        "http://127.0.0.1:${API_PORT}/api/help" | head -n 3 || warn "local API auth failed"
+    local noauth
+    noauth=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 \
+        "http://127.0.0.1:${API_PORT}/api/help" 2>/dev/null || true)
+    [ "$noauth" = "401" ] && ok "API rejects requests without a key" || warn "API returned ${noauth} without a key"
     if [ -n "$public" ]; then
         log "probing public URL"
         curl -fsS --max-time 10 "${public}/healthz" && printf '\n' || warn "public health failed"
@@ -1094,18 +739,85 @@ do_probe() {
 print_plan() {
     printf 'sshkit dry-run\n'
     printf '  action:        %s\n' "$ACTION"
-    printf '  public URL:    %s\n' "${PUBLIC_URL:-<required>}"
+    printf '  public URL:    %s\n' "${PUBLIC_URL:-<existing or required>}"
     printf '  router port:   %s\n' "$PORT"
-    printf '  SSH user:      %s\n' "$SSH_USER"
-    printf '  sshd port:     %s\n' "$SSH_PORT"
-    printf '  direct link:   %s\n' "$([ "$NO_DIRECT" = 1 ] && echo disabled || echo "ssh://${SSH_USER}@${SSH_PUBLIC_HOST:-<public-ip>}:${SSH_PUBLIC_PORT:-$SSH_PORT}")"
-    printf '  portal auth:   %s\n' "$([ "$NO_AUTH" = 1 ] && echo disabled || echo "user ${AUTH_USER}")"
+    printf '  API port:      %s\n' "$API_PORT"
+    printf '  portal auth:   user %s\n' "$AUTH_USER"
     printf '  install:       %s\n' "$BIN"
-    printf '  service:       %s\n' "$UNIT_FILE"
+    printf '  services:      %s\n' "$ROUTER_UNIT"
+    printf '                 %s\n' "$API_UNIT"
     printf '  config:        %s\n' "$CONFIG_FILE"
+    printf '  API key:       %s\n' "$API_KEY_FILE"
     printf '  invite:        %s\n' "$INVITE_FILE"
-    printf '  packages:      openssh-server ca-certificates curl\n'
+    printf '  packages:      ca-certificates curl tar\n'
     printf '  build:         prebuilt if available, otherwise rustc\n'
+    printf '  SSH/WS bridge: none (port 22 untouched)\n'
+}
+
+do_update() {
+    [ -f "$CONFIG_FILE" ] || die "no existing config; run the installer first"
+    ensure_service_user
+    ensure_dirs
+    log "updating sshkitd"
+    write_api_key
+    install_binary
+    write_config
+    write_units
+    start_services
+    cleanup_legacy
+    write_invite
+    public_health || true
+    ok "update complete"
+    printf '\nAPI key (also saved in %s):\n%s\n\n' "$INVITE_FILE" "$C_API_KEY"
+}
+
+install_all() {
+    log "sshkit installer ${VERSION}"
+    check_platform
+    install_base_packages
+    ensure_service_user
+    ensure_dirs
+    write_api_key
+    write_config
+    configure_firewall
+    install_binary
+    write_units
+    start_services
+    cleanup_legacy
+    write_invite
+    public_health || true
+    print_summary
+}
+
+uninstall_sshkit() {
+    [ "$ASSUME_YES" = 1 ] || {
+        printf 'Remove sshkit services and binary? Config is kept unless --purge. [y/N] '
+        read -r answer
+        case "$answer" in y|Y|yes|YES) ;; *) die "cancelled" ;; esac
+    }
+    log "stopping and disabling services"
+    systemctl disable --now sshkit sshkit-api >/dev/null 2>&1 || true
+    rm -f "$ROUTER_UNIT" "$API_UNIT"
+    systemctl daemon-reload || true
+    if command_exists ufw && ufw status 2>/dev/null | grep -q 'Status: active'; then
+        ufw delete allow "${PORT}/tcp" >/dev/null 2>&1 || true
+    fi
+    if command_exists firewall-cmd && systemctl is-active --quiet firewalld 2>/dev/null; then
+        firewall-cmd --permanent --remove-port="${PORT}/tcp" >/dev/null 2>&1 || true
+        firewall-cmd --reload >/dev/null 2>&1 || true
+    fi
+    rm -f "$BIN" "$CLI_LINK"
+    if [ "$PURGE" = 1 ]; then
+        log "purging configuration, API key and logs"
+        rm -rf "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR" "$INVITE_FILE"
+        if id -u "$SERVICE_USER" >/dev/null 2>&1; then
+            userdel "$SERVICE_USER" >/dev/null 2>&1 || true
+        fi
+        if getent group "$SERVICE_USER" >/dev/null 2>&1; then
+            groupdel "$SERVICE_USER" >/dev/null 2>&1 || true
+        fi
+    fi
+    ok "sshkit removed; port 22 and sshd were not modified"
 }
 
 main() {
@@ -1115,10 +827,9 @@ main() {
             if [ "$DRY_RUN" = 1 ]; then print_plan; exit 0; fi
             require_root
             [ -n "$PUBLIC_URL" ] || die "--url is required (try --help)"
-            validate_port "$PORT"
-            validate_port "$SSH_PORT"
-            [ -n "$SSH_PUBLIC_PORT" ] && validate_port "$SSH_PUBLIC_PORT"
-            [ "$FORCE" = 1 ] || check_platform
+            validate_app_port "$PORT"
+            validate_app_port "$API_PORT"
+            [ "$PORT" != "$API_PORT" ] || die "router port and API port must differ"
             TMP_DIR=$(mktemp -d /tmp/sshkit-setup.XXXXXX)
             trap 'rm -rf "${TMP_DIR:-}"' EXIT
             SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd || printf '%s' "$PWD")
@@ -1127,11 +838,10 @@ main() {
         update)
             if [ "$DRY_RUN" = 1 ]; then print_plan; exit 0; fi
             require_root
-            [ "$FORCE" = 1 ] || check_platform
+            check_platform
             TMP_DIR=$(mktemp -d /tmp/sshkit-update.XXXXXX)
             trap 'rm -rf "${TMP_DIR:-}"' EXIT
             SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd || printf '%s' "$PWD")
-            SSH_SERVICE=$(detect_ssh_service)
             do_update
             ;;
         status)
@@ -1140,15 +850,20 @@ main() {
             ;;
         probe)
             require_root
+            PORT=$(read_config_value listen)
+            PORT="${PORT##*:}"
+            PORT="${PORT:-$DEFAULT_PORT}"
+            API_PORT=$(read_config_value api_port)
+            API_PORT="${API_PORT:-$DEFAULT_API_PORT}"
             do_probe
             ;;
         uninstall)
             require_root
-            SSH_SERVICE=$(detect_ssh_service)
-            PORT=$(read_config_value listen | sed 's/.*://')
+            PORT=$(read_config_value listen)
+            PORT="${PORT##*:}"
             PORT="${PORT:-$DEFAULT_PORT}"
-            SSH_USER=$(read_config_value ssh_user)
-            SSH_USER="${SSH_USER:-root}"
+            API_PORT=$(read_config_value api_port)
+            API_PORT="${API_PORT:-$DEFAULT_API_PORT}"
             uninstall_sshkit
             ;;
         *)

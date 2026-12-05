@@ -187,18 +187,6 @@ impl Request {
         }
     }
 
-    pub fn query_token(&self) -> Option<&str> {
-        let query = self.query.as_deref()?;
-        for pair in query.split('&') {
-            let mut pieces = pair.splitn(2, '=');
-            let key = pieces.next().unwrap_or("");
-            if key == "token" {
-                return pieces.next();
-            }
-        }
-        None
-    }
-
     /// `Authorization: Bearer <token>`, used when a proxy strips custom headers.
     pub fn bearer_token(&self) -> Option<&str> {
         let header = self.header("authorization")?;

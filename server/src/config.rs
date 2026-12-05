@@ -6,6 +6,8 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_CONFIG: &str = "/etc/sshkit/config.conf";
+pub const MIN_PORT: u16 = 18080;
+pub const ROUTE_MIN_PORT: u16 = 18082;
 
 #[derive(Clone, Debug)]
 pub struct Route {
@@ -30,8 +32,11 @@ impl Route {
         let port: u16 = fields[1]
             .parse()
             .map_err(|_| format!("invalid route port: {}", fields[1]))?;
-        if port == 0 {
-            return Err("route port must not be zero".to_string());
+        if port < ROUTE_MIN_PORT {
+            return Err(format!(
+                "route port must be {} or higher",
+                ROUTE_MIN_PORT
+            ));
         }
         let path = fields[2].to_string();
         validate_path(&path)?;
@@ -104,17 +109,11 @@ pub struct Config {
     pub config_path: PathBuf,
     pub listen: String,
     pub public_url: String,
-    pub token_file: PathBuf,
     pub routes_file: PathBuf,
     pub portal_title: String,
     pub auth_user: String,
     pub auth_pass: String,
-    pub ssh_path: String,
-    pub ssh_target: String,
-    pub ssh_user: String,
-    pub ssh_public_host: String,
-    pub ssh_public_port: u16,
-    pub max_conns: usize,
+    pub api_port: u16,
     pub verbose: bool,
     pub routes: Vec<Route>,
 }
@@ -127,17 +126,11 @@ impl Config {
             config_path: path.to_path_buf(),
             listen: "0.0.0.0:18080".to_string(),
             public_url: String::new(),
-            token_file: PathBuf::from("/etc/sshkit/ws.token"),
             routes_file: PathBuf::from("/etc/sshkit/routes.conf"),
             portal_title: "sshkit".to_string(),
             auth_user: "admin".to_string(),
             auth_pass: String::new(),
-            ssh_path: "/ssh".to_string(),
-            ssh_target: "127.0.0.1:22".to_string(),
-            ssh_user: "root".to_string(),
-            ssh_public_host: String::new(),
-            ssh_public_port: 22,
-            max_conns: 256,
+            api_port: 18081,
             verbose: false,
             routes: Vec::new(),
         };
@@ -161,26 +154,20 @@ impl Config {
             match key.to_ascii_lowercase().as_str() {
                 "listen" => config.listen = value,
                 "public_url" => config.public_url = value,
-                "token_file" => config.token_file = PathBuf::from(value),
                 "routes_file" => config.routes_file = PathBuf::from(value),
                 "portal_title" => config.portal_title = value,
                 "auth_user" => config.auth_user = value,
                 "auth_pass" => config.auth_pass = value,
-                "ssh_path" => config.ssh_path = value,
-                "ssh_target" => config.ssh_target = value,
-                "ssh_user" => config.ssh_user = value,
-                "ssh_public_host" => config.ssh_public_host = value,
-                "ssh_public_port" => {
-                    config.ssh_public_port = value
+                "api_port" => {
+                    config.api_port = value
                         .parse()
-                        .map_err(|_| format!("invalid ssh_public_port: {}", value))?
-                }
-                "max_conns" => {
-                    config.max_conns = value
-                        .parse()
-                        .map_err(|_| format!("invalid max_conns: {}", value))?
+                        .map_err(|_| format!("invalid api_port: {}", value))?
                 }
                 "verbose" => config.verbose = parse_bool(&value),
+                "max_conns" | "token_file" | "ssh_path" | "ssh_target" | "ssh_user"
+                | "ssh_public_host" | "ssh_public_port" => {
+                    eprintln!("sshkit: warning: obsolete config key '{}' ignored", key);
+                }
                 other => eprintln!("sshkit: warning: unknown config key '{}'", other),
             }
         }
@@ -189,73 +176,34 @@ impl Config {
         if config.public_url.is_empty() {
             config.public_url = format!("http://{}", config.listen);
         }
-        if !config.ssh_path.starts_with('/') {
-            return Err("ssh_path must start with /".to_string());
+        if config.auth_user.is_empty() {
+            config.auth_user = "admin".to_string();
         }
-        if config.ssh_path.len() > 128
-            || config.ssh_path.contains("..")
-            || !config
-                .ssh_path
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'/' || b == b'-' || b == b'_' || b == b'.' || b == b'~')
-        {
-            return Err("ssh_path contains invalid characters".to_string());
+        if config.auth_pass.is_empty() {
+            return Err("auth_pass must not be empty (Basic auth is required)".to_string());
         }
-        config.ssh_path = config.ssh_path.trim_end_matches('/').to_string();
-        if config.ssh_path.is_empty() {
-            config.ssh_path = "/ssh".to_string();
-        }
-        if config.max_conns < 8 {
-            config.max_conns = 8;
-        }
-        if config.max_conns > 4096 {
-            config.max_conns = 4096;
+        if config.api_port < MIN_PORT {
+            return Err(format!("api_port must be {} or higher", MIN_PORT));
         }
         validate_host_port(&config.listen)?;
-        validate_host_port(&config.ssh_target)?;
-        if config.auth_pass.is_empty() {
-            config.auth_user.clear();
+        let listen_port = port_of(&config.listen)?;
+        if listen_port < MIN_PORT {
+            return Err(format!("listen port must be {} or higher", MIN_PORT));
+        }
+        if listen_port == config.api_port {
+            return Err("api_port must differ from the router listen port".to_string());
         }
 
         config.routes = load_routes(&config.routes_file)?;
         Ok(config)
     }
 
-    pub fn token(&self) -> Result<String, String> {
-        read_token(&self.token_file)
-    }
-
     pub fn base_url(&self) -> &str {
         self.public_url.trim_end_matches('/')
     }
 
-    pub fn ws_url(&self) -> String {
-        let base = self.base_url();
-        let secure = base.starts_with("https://");
-        let rest = if secure {
-            &base["https://".len()..]
-        } else if let Some(value) = base.strip_prefix("http://") {
-            value
-        } else {
-            base
-        };
-        let scheme = if secure { "wss" } else { "ws" };
-        format!("{}://{}{}", scheme, rest, self.ssh_path)
-    }
-
-    pub fn ssh_url(&self) -> Option<String> {
-        if self.ssh_public_host.is_empty() {
-            return None;
-        }
-        let host = if self.ssh_public_host.contains(':') && !self.ssh_public_host.starts_with('[') {
-            format!("[{}]", self.ssh_public_host)
-        } else {
-            self.ssh_public_host.clone()
-        };
-        Some(format!(
-            "ssh://{}@{}:{}",
-            self.ssh_user, host, self.ssh_public_port
-        ))
+    pub fn api_url(&self) -> String {
+        format!("{}/api/help", self.base_url())
     }
 
     /// Find a route and return the path that should be sent upstream.
@@ -339,6 +287,24 @@ pub fn validate_host_port(value: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub fn port_of(value: &str) -> Result<u16, String> {
+    validate_host_port(value)?;
+    let port_text = if value.starts_with('[') {
+        value
+            .rsplit_once("]:")
+            .map(|(_, port)| port)
+            .ok_or_else(|| format!("invalid address: {}", value))?
+    } else {
+        value
+            .rsplit_once(':')
+            .map(|(_, port)| port)
+            .ok_or_else(|| format!("invalid address: {}", value))?
+    };
+    port_text
+        .parse()
+        .map_err(|_| format!("invalid port in {}", value))
+}
+
 pub fn load_routes(path: &Path) -> Result<Vec<Route>, String> {
     let text = match fs::read_to_string(path) {
         Ok(value) => value,
@@ -372,22 +338,6 @@ pub fn render_routes(routes: &[Route]) -> String {
         out.push('\n');
     }
     out
-}
-
-pub fn read_token(path: &Path) -> Result<String, String> {
-    let text = fs::read_to_string(path)
-        .map_err(|error| format!("cannot read token {}: {}", path.display(), error))?;
-    let token = text.trim().to_string();
-    if token.len() < 16 {
-        return Err(format!(
-            "token in {} is too short (run: sshkit token rotate)",
-            path.display()
-        ));
-    }
-    if !token.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(format!("token in {} has invalid characters", path.display()));
-    }
-    Ok(token)
 }
 
 pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
@@ -433,31 +383,29 @@ pub fn atomic_write(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn route_match() {
-        let route = Route::parse("files 8081 /r/files/ ws strip").unwrap();
-        assert_eq!(route.name, "files");
-        assert_eq!(route.port, 8081);
-        assert!(route.ws);
-        assert!(route.strip);
-        let config = Config {
+    fn test_config(route: Route) -> Config {
+        Config {
             config_path: PathBuf::new(),
             listen: "0.0.0.0:18080".to_string(),
             public_url: "https://example.test".to_string(),
-            token_file: PathBuf::new(),
             routes_file: PathBuf::new(),
             portal_title: "sshkit".to_string(),
             auth_user: "admin".to_string(),
-            auth_pass: String::new(),
-            ssh_path: "/ssh".to_string(),
-            ssh_target: "127.0.0.1:22".to_string(),
-            ssh_user: "root".to_string(),
-            ssh_public_host: "example.test".to_string(),
-            ssh_public_port: 22,
-            max_conns: 256,
+            auth_pass: "secret".to_string(),
+            api_port: 18081,
             verbose: false,
             routes: vec![route],
-        };
+        }
+    }
+
+    #[test]
+    fn route_match() {
+        let route = Route::parse("files 18082 /r/files/ ws strip").unwrap();
+        assert_eq!(route.name, "files");
+        assert_eq!(route.port, 18082);
+        assert!(route.ws);
+        assert!(route.strip);
+        let config = test_config(route);
         assert_eq!(config.match_route("/r/files/").unwrap().1, "/");
         assert_eq!(config.match_route("/r/files/a/b").unwrap().1, "/a/b");
         assert_eq!(config.match_route("/r/other/").is_none(), true);
@@ -468,6 +416,14 @@ mod tests {
     fn bad_routes() {
         assert!(Route::parse("x 0 /r/x/").is_err());
         assert!(Route::parse("x 80 /x/").is_err());
-        assert!(Route::parse("x 80 /r/x/ ws bad-option").is_err());
+        assert!(Route::parse("x 18080 /x/").is_err());
+        assert!(Route::parse("x 18080 /r/x/ ws bad-option").is_err());
+    }
+
+    #[test]
+    fn ports() {
+        assert_eq!(port_of("0.0.0.0:18080").unwrap(), 18080);
+        assert!(port_of("0.0.0.0:80").is_ok());
+        assert!(port_of("bad").is_err());
     }
 }

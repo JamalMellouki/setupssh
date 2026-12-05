@@ -4,16 +4,7 @@ keys/
 sshkit_keys/
 sshkit_known_hosts
 known_hosts
-*invite*.txt
-*.token
-sshkit-invite.txt
 *.log
-
-# python
-__pycache__/
-*.pyc
-.venv/
-venv/
 
 # rust build output
 target/

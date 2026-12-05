@@ -1,8 +1,9 @@
-// sshkitd - dependency-free single-port router, SSH WebSocket bridge and CLI.
+// sshkitd - dependency-free single-port router and root HTTP control API.
 //
 // Build:  rustc -O src/main.rs -o sshkitd
 // or:     cargo build --release
 
+mod api;
 mod config;
 mod control;
 mod crypto;
@@ -10,14 +11,13 @@ mod http;
 mod portal;
 mod proxy;
 mod server;
-mod ws;
 
 use config::DEFAULT_CONFIG;
 use std::env;
 use std::fs;
 use std::path::Path;
 
-pub const VERSION: &str = "1.0.2";
+pub const VERSION: &str = "1.0.3";
 
 fn main() {
     let code = match run() {
@@ -69,8 +69,8 @@ fn run() -> Result<(), String> {
             }
             server::serve(&config)
         }
+        "api" => api_command(&config, &args[1..]),
         "route" => route_command(&config, &args[1..]),
-        "token" => token_command(&config, &args[1..]),
         "status" => control::status(&config),
         "doctor" => {
             let mut public_url: Option<String> = None;
@@ -90,11 +90,6 @@ fn run() -> Result<(), String> {
             }
             control::doctor(&config, public_url.as_deref())
         }
-        "invite" => {
-            let show_token = args.iter().any(|arg| arg == "--show-token");
-            control::invite(&config, show_token)
-        }
-        "probe" => probe_command(&config, &args[1..]),
         "selftest" => selftest(),
         "help" => {
             print_help();
@@ -102,6 +97,54 @@ fn run() -> Result<(), String> {
         }
         other => Err(format!("unknown command: {} (try --help)", other)),
     }
+}
+
+fn api_command(config: &str, args: &[String]) -> Result<(), String> {
+    let mut bind = "127.0.0.1:18081".to_string();
+    let mut key_file = "/etc/sshkit/api.key".to_string();
+    let mut data_dir = "/var/lib/sshkit".to_string();
+    let mut log_file = "/var/log/sshkit/api.log".to_string();
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--bind" => {
+                bind = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--bind needs a value".to_string())?
+                    .clone();
+                index += 2;
+            }
+            "--key-file" => {
+                key_file = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--key-file needs a value".to_string())?
+                    .clone();
+                index += 2;
+            }
+            "--data-dir" => {
+                data_dir = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--data-dir needs a value".to_string())?
+                    .clone();
+                index += 2;
+            }
+            "--log-file" => {
+                log_file = args
+                    .get(index + 1)
+                    .ok_or_else(|| "--log-file needs a value".to_string())?
+                    .clone();
+                index += 2;
+            }
+            other => return Err(format!("unknown api option: {}", other)),
+        }
+    }
+    api::serve(
+        config,
+        &bind,
+        Path::new(&key_file),
+        Path::new(&data_dir),
+        Path::new(&log_file),
+    )
 }
 
 fn route_command(config: &str, args: &[String]) -> Result<(), String> {
@@ -153,7 +196,15 @@ fn route_command(config: &str, args: &[String]) -> Result<(), String> {
             let port: u16 = positional[1]
                 .parse()
                 .map_err(|_| format!("invalid port: {}", positional[1]))?;
-            control::route_add(config, &positional[0], port, path, no_ws, keep_prefix, force)
+            control::route_add(
+                config,
+                &positional[0],
+                port,
+                path,
+                no_ws,
+                keep_prefix,
+                force,
+            )
         }
         "remove" => {
             if args.len() != 2 {
@@ -166,90 +217,6 @@ fn route_command(config: &str, args: &[String]) -> Result<(), String> {
     }
 }
 
-fn token_command(config: &str, args: &[String]) -> Result<(), String> {
-    if args.is_empty() {
-        return Err("token needs: rotate".to_string());
-    }
-    match args[0].as_str() {
-        "rotate" => {
-            let quiet = args.iter().any(|arg| arg == "--quiet");
-            control::token_rotate(config, quiet)
-        }
-        other => Err(format!("unknown token action: {}", other)),
-    }
-}
-
-fn probe_command(config: &str, args: &[String]) -> Result<(), String> {
-    let mut host = "127.0.0.1".to_string();
-    let mut port = 18080u16;
-    let mut path: Option<String> = None;
-    let mut token: Option<String> = None;
-    let mut timeout = 10.0f64;
-    let mut index = 0;
-    while index < args.len() {
-        match args[index].as_str() {
-            "--host" => {
-                host = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--host needs a value".to_string())?
-                    .clone();
-                index += 2;
-            }
-            "--port" => {
-                port = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--port needs a value".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --port".to_string())?;
-                index += 2;
-            }
-            "--path" => {
-                path = Some(
-                    args.get(index + 1)
-                        .ok_or_else(|| "--path needs a value".to_string())?
-                        .clone(),
-                );
-                index += 2;
-            }
-            "--token" => {
-                token = Some(
-                    args.get(index + 1)
-                        .ok_or_else(|| "--token needs a value".to_string())?
-                        .clone(),
-                );
-                index += 2;
-            }
-            "--timeout" => {
-                timeout = args
-                    .get(index + 1)
-                    .ok_or_else(|| "--timeout needs a value".to_string())?
-                    .parse()
-                    .map_err(|_| "invalid --timeout".to_string())?;
-                index += 2;
-            }
-            other => return Err(format!("unknown probe option: {}", other)),
-        }
-    }
-    if token.is_none() || path.is_none() {
-        let config = config::Config::load(Path::new(config))?;
-        if token.is_none() {
-            token = Some(config.token()?);
-        }
-        if path.is_none() {
-            path = Some(config.ssh_path.clone());
-        }
-    }
-    let banner = ws::probe_ssh(
-        &host,
-        port,
-        path.as_deref().unwrap_or("/ssh"),
-        token.as_deref().unwrap_or(""),
-        std::time::Duration::from_secs_f64(timeout),
-    )?;
-    println!("ok: {}:{} {} -> {}", host, port, path.unwrap_or_else(|| "/ssh".to_string()), banner);
-    Ok(())
-}
-
 fn check(condition: bool, label: &str) -> Result<(), String> {
     if condition {
         Ok(())
@@ -259,24 +226,17 @@ fn check(condition: bool, label: &str) -> Result<(), String> {
 }
 
 fn selftest() -> Result<(), String> {
-    use crypto::{b64_decode, b64_encode, sha1};
+    use crypto::{b64_decode, b64_encode, ct_eq};
     let mut count = 0;
 
-    let digest = sha1(b"abc");
-    let expected = [
-        0xa9, 0x99, 0x3e, 0x36, 0x47, 0x06, 0x81, 0x6a, 0xba, 0x3e, 0x25, 0x71, 0x78, 0x50,
-        0xc2, 0x6c, 0x9c, 0xd0, 0xd8, 0x9d,
-    ];
-    check(digest == expected, "SHA-1 vector")?;
-    count += 1;
     check(b64_encode(b"hello") == "aGVsbG8=", "base64 encode")?;
-    check(b64_decode("aGVsbG8=").as_deref() == Some(&b"hello"[..]), "base64 decode")?;
-    count += 2;
     check(
-        ws::accept_key("dGhlIHNhbXBsZSBub25jZQ==") == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=",
-        "websocket accept",
+        b64_decode("aGVsbG8=").as_deref() == Some(&b"hello"[..]),
+        "base64 decode",
     )?;
-    count += 1;
+    check(ct_eq(b"secret", b"secret"), "constant-time equal")?;
+    check(!ct_eq(b"secret", b"other!"), "constant-time different")?;
+    count += 4;
 
     let request = http::Request::parse(
         b"GET /r/files/a?x=1 HTTP/1.1\r\nHost: example.test\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n",
@@ -290,62 +250,74 @@ fn selftest() -> Result<(), String> {
     let auth = http::Request::parse(
         b"GET / HTTP/1.1\r\nHost: example\r\nAuthorization: Basic YWRtaW46c2VjcmV0\r\n\r\n",
     )?;
-    check(http::basic_auth_ok(&auth, "admin", "secret"), "basic auth accept")?;
+    check(
+        http::basic_auth_ok(&auth, "admin", "secret"),
+        "basic auth accept",
+    )?;
     check(!http::basic_auth_ok(&auth, "admin", "wrong"), "basic auth reject")?;
     count += 2;
 
-    let route = config::Route::parse("files 8081 /r/files/ ws strip")?;
-    check(route.name == "files" && route.port == 8081, "route parse")?;
+    let bearer = http::Request::parse(
+        b"POST /api/exec HTTP/1.1\r\nHost: example\r\nAuthorization: Bearer abc123\r\n\r\n",
+    )?;
+    check(bearer.bearer_token() == Some("abc123"), "bearer token")?;
+    count += 1;
+
+    let route = config::Route::parse("files 18082 /r/files/ ws strip")?;
+    check(route.name == "files" && route.port == 18082, "route parse")?;
     let mut cfg = config::Config {
         config_path: Path::new("/tmp/sshkit-selftest").to_path_buf(),
-        listen: "127.0.0.1:18080".to_string(),
+        listen: "0.0.0.0:18080".to_string(),
         public_url: "https://example.test".to_string(),
-        token_file: Path::new("/tmp/sshkit-selftest-token").to_path_buf(),
         routes_file: Path::new("/tmp/sshkit-selftest-routes").to_path_buf(),
         portal_title: "sshkit test".to_string(),
         auth_user: "admin".to_string(),
-        auth_pass: String::new(),
-        ssh_path: "/ssh".to_string(),
-        ssh_target: "127.0.0.1:22".to_string(),
-        ssh_user: "root".to_string(),
-        ssh_public_host: "example.test".to_string(),
-        ssh_public_port: 22,
-        max_conns: 16,
+        auth_pass: "secret".to_string(),
+        api_port: 18081,
         verbose: false,
         routes: vec![route],
     };
-    check(cfg.match_route("/r/files/").map(|item| item.1) == Some("/".to_string()), "route strip root")?;
-    check(cfg.match_route("/r/files/a/b").map(|item| item.1) == Some("/a/b".to_string()), "route strip nested")?;
-    check(cfg.redirect_path("/r/files").as_deref() == Some("/r/files/"), "route redirect")?;
-    check(cfg.ws_url() == "wss://example.test/ssh", "ws url")?;
-    check(cfg.ssh_url().as_deref() == Some("ssh://root@example.test:22"), "ssh url")?;
+    check(
+        cfg.match_route("/r/files/").map(|item| item.1) == Some("/".to_string()),
+        "route strip root",
+    )?;
+    check(
+        cfg.match_route("/r/files/a/b").map(|item| item.1) == Some("/a/b".to_string()),
+        "route strip nested",
+    )?;
+    check(
+        cfg.redirect_path("/r/files").as_deref() == Some("/r/files/"),
+        "route redirect",
+    )?;
+    check(cfg.api_url() == "https://example.test/api/help", "api url")?;
     count += 5;
     cfg.routes.clear();
     let page = portal::render(&cfg);
     check(page.contains("sshkit test"), "portal title")?;
-    count += 1;
+    check(page.contains("/api/help"), "portal api link")?;
+    count += 2;
 
     let temp = env::temp_dir().join(format!("sshkit-selftest-{}", crypto::random_hex(6)));
     fs::create_dir_all(&temp).map_err(|error| error.to_string())?;
     let routes_path = temp.join("routes.conf");
     let config_path = temp.join("config.conf");
-    let token_path = temp.join("ws.token");
-    config::atomic_write(&routes_path, b"files 8081 /r/files/ ws strip\n", 0o644)
+    config::atomic_write(&routes_path, b"files 18082 /r/files/ ws strip\n", 0o644)
         .map_err(|error| error.to_string())?;
     let config_text = format!(
-        "listen = 127.0.0.1:18080\npublic_url = https://example.test\ntoken_file = {}\nroutes_file = {}\nportal_title = sshkit test\nssh_public_host = example.test\n",
-        token_path.display(),
+        "listen = 127.0.0.1:18080\npublic_url = https://example.test\nroutes_file = {}\nportal_title = sshkit test\nauth_user = admin\nauth_pass = secret\napi_port = 18081\n",
         routes_path.display()
     );
     config::atomic_write(&config_path, config_text.as_bytes(), 0o600)
         .map_err(|error| error.to_string())?;
-    config::atomic_write(&token_path, b"0123456789abcdef0123456789abcdef\n", 0o600)
-        .map_err(|error| error.to_string())?;
     let loaded = config::Config::load(&config_path)?;
     check(loaded.routes.len() == 1, "config routes load")?;
-    check(loaded.token()? == "0123456789abcdef0123456789abcdef", "config token load")?;
-    count += 2;
+    check(loaded.api_port == 18081, "config api port")?;
+    check(loaded.auth_pass == "secret", "config auth pass")?;
+    count += 3;
     let _ = fs::remove_dir_all(&temp);
+
+    api::selftest()?;
+    count += 1;
 
     println!("selftest: ok ({} checks)", count);
     Ok(())
@@ -353,24 +325,23 @@ fn selftest() -> Result<(), String> {
 
 fn print_help() {
     println!(
-        "sshkitd {} - single-port SSH/HTTP router\n\
+        "sshkitd {} - single-port router and root HTTP control API\n\
 \n\
 usage:\n\
   sshkitd serve [--config PATH]\n\
+  sshkitd api [--bind 127.0.0.1:18081] [--key-file PATH] [--data-dir PATH] [--log-file PATH]\n\
   sshkitd route add NAME PORT [--path /r/NAME/] [--no-ws] [--keep-prefix] [--force]\n\
   sshkitd route remove NAME\n\
   sshkitd route list\n\
-  sshkitd token rotate [--quiet]\n\
   sshkitd status\n\
   sshkitd doctor [--url https://host/healthz]\n\
-  sshkitd invite [--show-token]\n\
-  sshkitd probe [--host 127.0.0.1] [--port 18080] [--path /ssh] [--token TOKEN]\n\
   sshkitd selftest\n\
 \n\
 The default config is {}.\n\
 HTTP routes live in the routes file and are reloaded automatically.\n\
-SSH itself is provided by OpenSSH, not by this daemon; the WebSocket\n\
-endpoint /ssh is only a fallback transport.",
+Ports: router 18080, control API 18081, internal services 18082 and up.\n\
+The API is Bearer-only and runs as root; the router terminates nothing and\n\
+is intended to sit behind the platform HTTPS proxy.",
         VERSION, DEFAULT_CONFIG
     );
 }

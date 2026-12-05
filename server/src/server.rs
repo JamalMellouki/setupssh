@@ -1,14 +1,13 @@
 // Listener, connection dispatch, hot reload and graceful shutdown.
 
-use crate::config::Config;
+use crate::config::{Config, Route};
 use crate::http::{self, Conn, Request};
 use crate::portal;
 use crate::proxy;
-use crate::ws;
 use std::fs;
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
@@ -54,28 +53,28 @@ mod signals {
 #[derive(Clone)]
 struct State {
     config: Config,
-    token: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Watch {
     config: Option<SystemTime>,
     routes: Option<SystemTime>,
-    token: Option<SystemTime>,
 }
 
 pub fn serve(config_path: &str) -> Result<(), String> {
     signals::install();
     let config = Config::load(Path::new(config_path))?;
-    let token = config.token()?;
     let listen = config.listen.clone();
-    let listener = TcpListener::bind(&listen)
-        .map_err(|error| format!("cannot listen on {}: {} (is another app using the port?)", listen, error))?;
+    let listener = TcpListener::bind(&listen).map_err(|error| {
+        format!(
+            "cannot listen on {}: {} (is another app using the port?)",
+            listen, error
+        )
+    })?;
     listener
         .set_nonblocking(true)
         .map_err(|error| format!("cannot configure listener: {}", error))?;
-    let state = Arc::new(RwLock::new(State { config, token }));
-    let counter = Arc::new(AtomicUsize::new(0));
+    let state = Arc::new(RwLock::new(State { config }));
     let mut watch = current_watch(Path::new(config_path), &state.read().unwrap().config);
     let mut last_check = Instant::now();
     let mut last_reload_error: Option<String> = None;
@@ -83,40 +82,23 @@ pub fn serve(config_path: &str) -> Result<(), String> {
     {
         let state = state.read().unwrap();
         println!(
-            "sshkitd {} listening on {} -> ssh {}",
+            "sshkitd {} listening on {} -> api 127.0.0.1:{}",
             crate::VERSION,
             state.config.listen,
-            state.config.ssh_target
+            state.config.api_port
         );
         println!(
-            "public {}  ws {}",
+            "public {}  routes: {}  concurrency: unlimited",
             state.config.base_url(),
-            state.config.ws_url()
+            state.config.routes.len()
         );
-        println!("routes: {}  max connections: {}", state.config.routes.len(), state.config.max_conns);
     }
 
     while !STOP.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, peer)) => {
-                let current = counter.fetch_add(1, Ordering::SeqCst);
                 let state_snapshot = state.read().unwrap().clone();
-                if current >= state_snapshot.config.max_conns {
-                    counter.fetch_sub(1, Ordering::SeqCst);
-                    let mut conn = Conn::new(stream);
-                    let _ = conn.write_all(&http::text_response(
-                        503,
-                        http::reason(503),
-                        "server busy, try again\n",
-                    ));
-                    let _ = conn.flush();
-                    continue;
-                }
-                let thread_counter = counter.clone();
-                thread::spawn(move || {
-                    handle_client(stream, peer, state_snapshot);
-                    thread_counter.fetch_sub(1, Ordering::SeqCst);
-                });
+                thread::spawn(move || handle_client(stream, peer, state_snapshot));
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(50));
@@ -157,15 +139,13 @@ pub fn serve(config_path: &str) -> Result<(), String> {
 
 fn reload(config_path: &str) -> Result<State, String> {
     let config = Config::load(Path::new(config_path))?;
-    let token = config.token()?;
-    Ok(State { config, token })
+    Ok(State { config })
 }
 
 fn current_watch(config_path: &Path, config: &Config) -> Watch {
     Watch {
         config: mtime(config_path),
         routes: mtime(&config.routes_file),
-        token: mtime(&config.token_file),
     }
 }
 
@@ -196,12 +176,7 @@ fn handle_client(stream: TcpStream, peer: SocketAddr, state: State) {
         }
     };
     if state.config.verbose {
-        eprintln!(
-            "sshkitd: {} {} {}",
-            peer,
-            req.method,
-            req.target
-        );
+        eprintln!("sshkitd: {} {} {}", peer, req.method, req.target);
     }
 
     if req.path == "/healthz" {
@@ -209,9 +184,8 @@ fn handle_client(stream: TcpStream, peer: SocketAddr, state: State) {
         return;
     }
 
-    let ssh_prefix = format!("{}/", state.config.ssh_path);
-    if req.path == state.config.ssh_path || req.path.starts_with(&ssh_prefix) {
-        handle_ssh(conn, req, state, peer);
+    if req.path == "/api" || req.path.starts_with("/api/") {
+        handle_api(conn, req, state, peer);
         return;
     }
 
@@ -273,7 +247,9 @@ fn handle_client(stream: TcpStream, peer: SocketAddr, state: State) {
             "http"
         };
         let ip = peer.ip().to_string();
-        if let Err(error) = proxy::proxy(conn, &req, &route, &upstream_path, upstream, &ip, proto) {
+        if let Err(error) =
+            proxy::proxy(conn, &req, &route, &upstream_path, upstream, &ip, proto, false)
+        {
             if state.config.verbose {
                 eprintln!("sshkitd: proxy {}: {}", route.name, error);
             }
@@ -282,6 +258,10 @@ fn handle_client(stream: TcpStream, peer: SocketAddr, state: State) {
     }
 
     if let Some(target) = state.config.redirect_path(&req.path) {
+        if !http::basic_auth_ok(&req, &state.config.auth_user, &state.config.auth_pass) {
+            let _ = write_unauthorized(&mut conn);
+            return;
+        }
         let location = req.target_with_query(&target);
         let body = format!("moved to {}\n", location);
         let response = http::response(
@@ -299,51 +279,42 @@ fn handle_client(stream: TcpStream, peer: SocketAddr, state: State) {
     let _ = write_text(&mut conn, 404, "not found\n");
 }
 
-fn handle_ssh(mut conn: Conn, req: Request, state: State, peer: SocketAddr) {
-    if req.method != "GET" {
-        let _ = write_text(&mut conn, 405, "websocket requires GET\n");
+fn handle_api(mut conn: Conn, req: Request, state: State, peer: SocketAddr) {
+    if req.method == "CONNECT" {
+        let _ = write_text(&mut conn, 405, "CONNECT is not supported\n");
         return;
     }
-    if !req.is_websocket() {
-        let _ = write_text(&mut conn, 426, "websocket upgrade required\n");
+    if req.is_websocket() {
+        let _ = write_text(&mut conn, 426, "the API does not accept websockets\n");
         return;
     }
-    let ssh_prefix = format!("{}/", state.config.ssh_path);
-    let path_token = req.path.strip_prefix(&ssh_prefix).filter(|value| !value.is_empty());
-    let presented = [
-        req.header("x-sshkit-token"),
-        req.query_token(),
-        path_token,
-        req.bearer_token(),
-    ];
-    let authorized = presented
-        .iter()
-        .flatten()
-        .any(|value| crate::crypto::ct_eq(value.as_bytes(), state.token.as_bytes()));
-    if !authorized {
-        let _ = write_text(&mut conn, 403, "forbidden: bad websocket token\n");
-        if state.config.verbose {
-            eprintln!("sshkitd: {}: bad websocket token", peer);
-        }
-        return;
-    }
-    let target = match ws::connect_target(&state.config.ssh_target, Duration::from_secs(10)) {
+    let route = Route {
+        name: "api".to_string(),
+        port: state.config.api_port,
+        path: "/api/".to_string(),
+        ws: false,
+        strip: false,
+    };
+    let upstream = match proxy::connect(&route) {
         Ok(value) => value,
         Err(error) => {
-            let _ = write_text(&mut conn, 502, &format!("sshd unavailable: {}\n", error));
+            let _ = write_text(
+                &mut conn,
+                502,
+                &format!("control API unavailable: 127.0.0.1:{} ({})\n", route.port, error),
+            );
             return;
         }
     };
-    if let Err(error) = ws::handshake(&mut conn, &req) {
+    let proto = if state.config.base_url().starts_with("https://") {
+        "https"
+    } else {
+        "http"
+    };
+    let ip = peer.ip().to_string();
+    if let Err(error) = proxy::proxy(conn, &req, &route, &req.path, upstream, &ip, proto, true) {
         if state.config.verbose {
-            eprintln!("sshkitd: websocket handshake: {}", error);
-        }
-        return;
-    }
-    let stop = Arc::new(AtomicBool::new(false));
-    if let Err(error) = ws::run_tunnel(conn, target, stop) {
-        if state.config.verbose {
-            eprintln!("sshkitd: websocket tunnel: {}", error);
+            eprintln!("sshkitd: proxy api: {}", error);
         }
     }
 }

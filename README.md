@@ -157,8 +157,10 @@ transport. Use it only when direct SSH is unavailable.
 
 The generated `/root/sshkit-invite.txt` includes a ready-to-paste
 `Client invite (sshkit.py)` string. The WebSocket endpoint accepts the token in
-`X-SSHKit-Token`, `?token=`, or `Authorization: Bearer`; the last form works
-through proxies that strip custom headers. `sshkit.py` sends both headers.
+`X-SSHKit-Token`, `?token=`, `Authorization: Bearer`, or the path
+`/ssh/<token>`. The path form works through proxies that strip custom headers
+and query strings. `sshkit.py` sends both headers; its generated invite uses the
+path form.
 
 ### Portal and routes
 

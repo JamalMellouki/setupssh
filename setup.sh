@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 umask 027
 
-VERSION="1.0.1"
+VERSION="1.0.2"
 REPO="JamalMellouki/setupssh"
 REPO_URL="https://github.com/${REPO}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/main"
@@ -803,7 +803,7 @@ public_health() {
 write_invite() {
     local public="${C_PUBLIC_URL:-$PUBLIC_URL}" ssh_host="${C_SSH_PUBLIC_HOST:-$SSH_PUBLIC_HOST}"
     local ssh_port="${C_SSH_PUBLIC_PORT:-${SSH_PUBLIC_PORT:-$SSH_PORT}}"
-    local ws_url="" host_display="" host_key_fp="" key_text="" token="" host_key="" client_invite=""
+    local ws_url="" ws_auth_url="" host_display="" host_key_fp="" key_text="" token="" host_key="" client_invite=""
     if [ -n "$public" ]; then
         case "$public" in
             https://*) ws_url="wss://${public#https://}/ssh" ;;
@@ -825,9 +825,10 @@ write_invite() {
     fi
     token=$(cat "$TOKEN_FILE" 2>/dev/null || true)
     if [ -n "$token" ] && [ -n "$ws_url" ]; then
+        ws_auth_url="${ws_url}/${token}"
         local client_host="${ssh_host:-127.0.0.1}" json
         json=$(printf '{"v":1,"name":"lab","transport":"wss","ssh_host":"%s","ssh_user":"%s","ssh_port":%s,"ws_url":"%s","token":"%s","host_key":"%s","identity_file":"keys/lab_ed25519"}' \
-            "$client_host" "$SSH_USER" "$ssh_port" "$ws_url" "$token" "$host_key")
+            "$client_host" "$SSH_USER" "$ssh_port" "$ws_auth_url" "$token" "$host_key")
         client_invite=$(printf '%s' "$json" | base64 | tr -d '\n' | tr '+/' '-_' | tr -d '=')
     fi
 
@@ -860,6 +861,9 @@ write_invite() {
         echo "WebSocket fallback:"
         echo "  URL:   ${ws_url:-not configured}"
         echo "  Token: ${token:-not configured}"
+        if [ -n "$ws_auth_url" ]; then
+            echo "  Path:  ${ws_auth_url}  (works when a proxy strips headers)"
+        fi
         if [ -n "$client_invite" ]; then
             echo
             echo "Client invite (sshkit.py):"

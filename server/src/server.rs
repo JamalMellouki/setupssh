@@ -209,7 +209,8 @@ fn handle_client(stream: TcpStream, peer: SocketAddr, state: State) {
         return;
     }
 
-    if req.path == state.config.ssh_path {
+    let ssh_prefix = format!("{}/", state.config.ssh_path);
+    if req.path == state.config.ssh_path || req.path.starts_with(&ssh_prefix) {
         handle_ssh(conn, req, state, peer);
         return;
     }
@@ -307,12 +308,19 @@ fn handle_ssh(mut conn: Conn, req: Request, state: State, peer: SocketAddr) {
         let _ = write_text(&mut conn, 426, "websocket upgrade required\n");
         return;
     }
-    let presented = req
-        .header("x-sshkit-token")
-        .or_else(|| req.query_token())
-        .or_else(|| req.bearer_token())
-        .unwrap_or("");
-    if !crate::crypto::ct_eq(presented.as_bytes(), state.token.as_bytes()) {
+    let ssh_prefix = format!("{}/", state.config.ssh_path);
+    let path_token = req.path.strip_prefix(&ssh_prefix).filter(|value| !value.is_empty());
+    let presented = [
+        req.header("x-sshkit-token"),
+        req.query_token(),
+        path_token,
+        req.bearer_token(),
+    ];
+    let authorized = presented
+        .iter()
+        .flatten()
+        .any(|value| crate::crypto::ct_eq(value.as_bytes(), state.token.as_bytes()));
+    if !authorized {
         let _ = write_text(&mut conn, 403, "forbidden: bad websocket token\n");
         if state.config.verbose {
             eprintln!("sshkitd: {}: bad websocket token", peer);

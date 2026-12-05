@@ -96,6 +96,13 @@ case "$banner" in
 esac
 pass "websocket probe: $banner"
 
+banner=$("$BIN" probe --host 127.0.0.1 --port "$PORT" --path "/ssh/${TOKEN}" --token "" --timeout 5)
+case "$banner" in
+    *"SSH-2.0-sshkit-test"*) ;;
+    *) fail "unexpected path-token banner: $banner" ;;
+esac
+pass "websocket path token: $banner"
+
 if "$BIN" probe --host 127.0.0.1 --port "$PORT" --path /ssh --token wrong-token --timeout 3 >/dev/null 2>&1; then
     fail "bad token was accepted"
 fi

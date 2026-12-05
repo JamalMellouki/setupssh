@@ -17,7 +17,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
-pub const VERSION: &str = "1.0.1";
+pub const VERSION: &str = "1.0.2";
 
 fn main() {
     let code = match run() {

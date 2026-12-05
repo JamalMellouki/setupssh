@@ -40,7 +40,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 APP = "sshkit"
-VERSION = "1.0.1"
+VERSION = "1.0.2"
 DEFAULT_SERVER_CONFIG = "/etc/sshkit/config.json"
 DEFAULT_REMOTE_SSHKIT = "/opt/sshkit/sshkit.py"
 WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"

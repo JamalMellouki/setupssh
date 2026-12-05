@@ -10,7 +10,7 @@
 set -Eeuo pipefail
 umask 027
 
-VERSION="1.0.3"
+VERSION="1.1.0"
 REPO="JamalMellouki/setupssh"
 REPO_URL="https://github.com/${REPO}"
 RAW_URL="https://raw.githubusercontent.com/${REPO}/main"
@@ -20,6 +20,8 @@ DATA_DIR="/var/lib/sshkit"
 LOG_DIR="/var/log/sshkit"
 CONFIG_FILE="${CONFIG_DIR}/config.conf"
 ROUTES_FILE="${CONFIG_DIR}/routes.conf"
+NODES_FILE="${CONFIG_DIR}/nodes.conf"
+JOIN_TOKEN_FILE="${CONFIG_DIR}/join.token"
 API_KEY_FILE="${CONFIG_DIR}/api.key"
 INVITE_FILE="/root/sshkit-api.txt"
 BIN="/usr/local/bin/sshkitd"
@@ -53,6 +55,7 @@ PURGE=0
 FORCE=0
 TMP_DIR=""
 SCRIPT_DIR=""
+C_JOIN_TOKEN=""
 
 if [ -t 1 ]; then
     C_RESET=$'\033[0m'; C_BOLD=$'\033[1m'; C_DIM=$'\033[2m'
@@ -106,6 +109,19 @@ Ports:
 Persistence:
   sshkit.service and sshkit-api.service are enabled at boot, use
   Restart=always, and keep the API key, config, uploads and audit log on disk.
+
+Sub-nodes:
+  The join token is stored in ${JOIN_TOKEN_FILE} (mode 600).
+  Install a Docker host as a sub-node with:
+
+    sudo URL='https://node.example.net' JOIN='<join token>' \\
+      bash -c "\$(curl -fsSL ${RAW_URL}/nodes/setup.sh)"
+
+  Then control it from this machine:
+
+    sshkit node list --check
+    sshkit node exec NAME -- docker ps
+    sshkit node route NAME add app 18082
 
 Example:
   curl -fsSL ${RAW_URL}/setup.sh | sudo bash -s -- \\
@@ -291,15 +307,18 @@ fetch_binary() {
     if curl -fsSL --retry 2 --max-time 40 "$url" -o "$out" 2>/dev/null; then
         if [ "$(head -c 4 "$out" | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]; then
             chmod 755 "$out"
-            if "$out" --version >/dev/null 2>&1; then
-                ok "downloaded ${url}" >&2
+            local actual
+            actual=$("$out" --version 2>/dev/null || true)
+            if [ "$actual" = "sshkitd ${VERSION}" ]; then
+                ok "downloaded ${url} (${actual})" >&2
                 printf '%s\n' "$out"
                 return 0
             fi
+            warn "prebuilt binary is '${actual:-unknown}', expected 'sshkitd ${VERSION}'" >&2
         fi
     fi
 
-    warn "prebuilt binary unavailable; building from source (one-time)"
+    warn "prebuilt binary unavailable or outdated; building ${VERSION} from source (one-time)"
     if ! command_exists rustc; then
         log "installing rustc"
         apt_install rustc
@@ -352,6 +371,37 @@ write_api_key() {
     esac
     C_API_KEY="$key"
     ok "API key ready (256 characters, mode 600)"
+}
+
+write_join_token() {
+    local token=""
+    if [ -f "$JOIN_TOKEN_FILE" ]; then
+        token=$(tr -d '[:space:]' < "$JOIN_TOKEN_FILE" || true)
+    fi
+    case "$token" in
+        *[!A-Za-z0-9._~-]*|'') token="" ;;
+    esac
+    if [ "${#token}" -lt 32 ] || [ "${#token}" -gt 256 ]; then
+        token=""
+    fi
+    if [ -z "$token" ]; then
+        log "generating a sub-node join token"
+        token=$(rand_hex 32)
+        printf '%s\n' "$token" > "$JOIN_TOKEN_FILE"
+    fi
+    chown root:root "$JOIN_TOKEN_FILE"
+    chmod 600 "$JOIN_TOKEN_FILE"
+    C_JOIN_TOKEN="$token"
+    ok "sub-node join token ready (mode 600)"
+}
+
+write_nodes_registry() {
+    if [ ! -f "$NODES_FILE" ]; then
+        printf '# sshkit nodes: name<TAB>url<TAB>key<TAB>added\n' > "$NODES_FILE"
+    fi
+    chown root:root "$NODES_FILE"
+    chmod 600 "$NODES_FILE"
+    ok "sub-node registry ready: ${NODES_FILE}"
 }
 
 write_config() {
@@ -640,6 +690,14 @@ write_invite() {
         echo "  curl -sS -H 'Authorization: Bearer ${C_API_KEY}' \\"
         echo "    '${public}/api/download?path=/root/backup.tar' -o backup.tar"
         echo
+        echo "Sub-nodes (Docker hosts):"
+        echo "  join token: ${C_JOIN_TOKEN}"
+        echo "  add a node:"
+        echo "    sudo URL='https://node.example.net' JOIN='${C_JOIN_TOKEN}' \\"
+        echo "      bash -c \"\$(curl -fsSL ${RAW_URL}/nodes/setup.sh)\""
+        echo "  list nodes: sshkit node list --check"
+        echo "  control:    sshkit node exec NAME -- docker ps"
+        echo
         echo "All endpoints: ${public}/api/help"
         echo "Audit log: /var/log/sshkit/api.log (24-hour retention, mode 600)"
         echo
@@ -660,6 +718,8 @@ print_summary() {
     printf 'API key:      %s\n' "$C_API_KEY"
     printf 'Key file:     %s (mode 600)\n' "$API_KEY_FILE"
     printf 'Invite file:  %s\n' "$INVITE_FILE"
+    printf 'Join token:   %s\n' "${C_JOIN_TOKEN:-<see ${JOIN_TOKEN_FILE}>}"
+    printf 'Nodes file:   %s (mode 600)\n' "$NODES_FILE"
     printf 'Router:       0.0.0.0:%s\n' "$PORT"
     printf 'API:          127.0.0.1:%s\n' "$API_PORT"
     printf 'Services:     systemctl status sshkit sshkit-api\n'
@@ -699,6 +759,19 @@ print_status() {
     else
         printf 'api key:        missing\n'
     fi
+    if [ -f "$JOIN_TOKEN_FILE" ]; then
+        printf 'join token:     %s (%s chars)\n' \
+            "$(stat -c '%a %U:%G' "$JOIN_TOKEN_FILE" 2>/dev/null || true)" \
+            "$(tr -d '[:space:]' < "$JOIN_TOKEN_FILE" | wc -c | tr -d ' ')"
+    else
+        printf 'join token:     missing (run --update)\n'
+    fi
+    if [ -f "$NODES_FILE" ]; then
+        printf 'nodes:          %s registered\n' \
+            "$(awk 'BEGIN { FS = "\t" } NF == 4 && $0 !~ /^#/ { count++ } END { print count + 0 }' "$NODES_FILE")"
+    else
+        printf 'nodes:          0 registered\n'
+    fi
     if wait_for_health "$port" 2; then
         ok "router health on 127.0.0.1:${port}/healthz"
     else
@@ -711,6 +784,8 @@ print_status() {
     fi
     printf 'routes:\n'
     "$BIN" route list --config "$CONFIG_FILE" 2>/dev/null || true
+    printf 'nodes:\n'
+    "$BIN" node list 2>/dev/null || true
 }
 
 do_probe() {
@@ -748,6 +823,8 @@ print_plan() {
     printf '                 %s\n' "$API_UNIT"
     printf '  config:        %s\n' "$CONFIG_FILE"
     printf '  API key:       %s\n' "$API_KEY_FILE"
+    printf '  join token:    %s\n' "$JOIN_TOKEN_FILE"
+    printf '  nodes file:    %s\n' "$NODES_FILE"
     printf '  invite:        %s\n' "$INVITE_FILE"
     printf '  packages:      ca-certificates curl tar\n'
     printf '  build:         prebuilt if available, otherwise rustc\n'
@@ -760,6 +837,8 @@ do_update() {
     ensure_dirs
     log "updating sshkitd"
     write_api_key
+    write_join_token
+    write_nodes_registry
     install_binary
     write_config
     write_units
@@ -778,6 +857,8 @@ install_all() {
     ensure_service_user
     ensure_dirs
     write_api_key
+    write_join_token
+    write_nodes_registry
     write_config
     configure_firewall
     install_binary
@@ -808,7 +889,7 @@ uninstall_sshkit() {
     fi
     rm -f "$BIN" "$CLI_LINK"
     if [ "$PURGE" = 1 ]; then
-        log "purging configuration, API key and logs"
+        log "purging configuration, API key, join token, nodes registry and logs"
         rm -rf "$CONFIG_DIR" "$DATA_DIR" "$LOG_DIR" "$INVITE_FILE"
         if id -u "$SERVICE_USER" >/dev/null 2>&1; then
             userdel "$SERVICE_USER" >/dev/null 2>&1 || true

@@ -38,8 +38,10 @@ jobs:
       - name: Shell checks
         run: |
           bash -n setup.sh
+          bash -n nodes/setup.sh
+          bash -n nodes/sshkit-user.sh
           bash -n tests/integration.sh
-          shellcheck -S warning setup.sh tests/integration.sh
+          shellcheck -S warning setup.sh nodes/setup.sh nodes/sshkit-user.sh tests/integration.sh
 
       - name: Integration test
         run: bash tests/integration.sh

@@ -8,6 +8,7 @@ mod config;
 mod control;
 mod crypto;
 mod http;
+mod nodes;
 mod portal;
 mod proxy;
 mod server;
@@ -17,7 +18,7 @@ use std::env;
 use std::fs;
 use std::path::Path;
 
-pub const VERSION: &str = "1.0.3";
+pub const VERSION: &str = "1.1.0";
 
 fn main() {
     let code = match run() {
@@ -71,6 +72,7 @@ fn run() -> Result<(), String> {
         }
         "api" => api_command(&config, &args[1..]),
         "route" => route_command(&config, &args[1..]),
+        "node" => nodes::command(&args[1..]),
         "status" => control::status(&config),
         "doctor" => {
             let mut public_url: Option<String> = None;
@@ -317,7 +319,8 @@ fn selftest() -> Result<(), String> {
     let _ = fs::remove_dir_all(&temp);
 
     api::selftest()?;
-    count += 1;
+    nodes::selftest()?;
+    count += 2;
 
     println!("selftest: ok ({} checks)", count);
     Ok(())
@@ -333,6 +336,21 @@ usage:\n\
   sshkitd route add NAME PORT [--path /r/NAME/] [--no-ws] [--keep-prefix] [--force]\n\
   sshkitd route remove NAME\n\
   sshkitd route list\n\
+  sshkitd node token [--rotate]\n\
+  sshkitd node list [--check]\n\
+  sshkitd node add NAME URL KEY [--force]\n\
+  sshkitd node remove NAME [--yes]\n\
+  sshkitd node status [NAME] [--full]\n\
+  sshkitd node exec NAME [--timeout N] [--confirm] -- COMMAND\n\
+  sshkitd node services NAME\n\
+  sshkitd node logs NAME [--unit UNIT] [--lines N]\n\
+  sshkitd node files NAME PATH\n\
+  sshkitd node docker NAME list | ACTION [TARGET] [--yes]\n\
+  sshkitd node route NAME add|remove|list ...\n\
+  sshkitd node api NAME METHOD PATH [--data k=v] [--confirm] [--output FILE]\n\
+  sshkitd node download NAME REMOTE LOCAL\n\
+  sshkitd node upload NAME LOCAL REMOTE\n\
+  sshkitd node doctor\n\
   sshkitd status\n\
   sshkitd doctor [--url https://host/healthz]\n\
   sshkitd selftest\n\

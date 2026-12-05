@@ -36,6 +36,11 @@ jobs:
           mkdir -p dist
           cp "server/target/${{ matrix.target }}/release/sshkitd" "dist/sshkitd-${{ matrix.arch }}"
           file "dist/sshkitd-${{ matrix.arch }}"
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            cp setup.sh dist/setup.sh
+            cp nodes/setup.sh dist/nodes-setup.sh
+            cp nodes/sshkit-user.sh dist/sshkit-user.sh
+          fi
 
       - name: Self-test (native only)
         if: matrix.arch == 'x86_64'

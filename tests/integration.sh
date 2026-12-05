@@ -7,16 +7,23 @@ BIN="${ROOT}/target/sshkitd-test"
 WORK="$(mktemp -d /tmp/sshkit-it.XXXXXX)"
 ROUTER_PID=""
 API_PID=""
+NODE_API_PID=""
 HTTP_PID=""
 SLEEP_PID=""
 PORT="18980"
 API_PORT="18981"
+NODE_PORT="18983"
+NODE_API_PORT="18984"
 HTTP_PORT="18982"
 API_KEY="$(head -c 128 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+NODE_API_KEY="$(head -c 128 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+NODE_NAME="node1"
+JOIN_TOKEN="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
 
 cleanup() {
     [ -n "$ROUTER_PID" ] && kill "$ROUTER_PID" 2>/dev/null || true
     [ -n "$API_PID" ] && kill "$API_PID" 2>/dev/null || true
+    [ -n "$NODE_API_PID" ] && kill "$NODE_API_PID" 2>/dev/null || true
     [ -n "$HTTP_PID" ] && kill "$HTTP_PID" 2>/dev/null || true
     [ -n "$SLEEP_PID" ] && kill "$SLEEP_PID" 2>/dev/null || true
     wait 2>/dev/null || true
@@ -62,14 +69,37 @@ verbose = true
 EOF
 printf '# routes\n' > "$WORK/routes.conf"
 
+printf '%s\n' "$NODE_API_KEY" > "$WORK/node.key"
+chmod 600 "$WORK/node.key"
+printf '%s\n' "$JOIN_TOKEN" > "$WORK/join.token"
+chmod 600 "$WORK/join.token"
+export SSHKIT_NODES_FILE="$WORK/nodes.conf"
+export SSHKIT_JOIN_TOKEN_FILE="$WORK/join.token"
+cat > "$WORK/node.conf" <<EOF
+listen = 127.0.0.1:${NODE_PORT}
+public_url = http://127.0.0.1:${NODE_PORT}
+routes_file = ${WORK}/node-routes.conf
+portal_title = sshkit node
+auth_user = admin
+auth_pass = nodesecret
+api_port = ${NODE_API_PORT}
+verbose = true
+EOF
+printf '# routes\n' > "$WORK/node-routes.conf"
+
 echo "==> starting API and router"
 "$BIN" api --config "$WORK/config.conf" --bind "127.0.0.1:${API_PORT}" \
     --key-file "$WORK/api.key" --data-dir "$WORK/state" --log-file "$WORK/api.log" \
     >"$WORK/api.out" 2>&1 &
 API_PID=$!
+"$BIN" api --config "$WORK/node.conf" --bind "127.0.0.1:${NODE_API_PORT}" \
+    --key-file "$WORK/node.key" --data-dir "$WORK/node-state" --log-file "$WORK/node.log" \
+    >"$WORK/node.out" 2>&1 &
+NODE_API_PID=$!
 "$BIN" serve --config "$WORK/config.conf" >"$WORK/router.out" 2>&1 &
 ROUTER_PID=$!
 wait_http "http://127.0.0.1:${API_PORT}/api/help" || true
+wait_http "http://127.0.0.1:${NODE_API_PORT}/api/help" || true
 wait_http "http://127.0.0.1:${PORT}/healthz" || {
     cat "$WORK/router.out" "$WORK/api.out" >&2
     fail "router health"
@@ -201,6 +231,62 @@ echo "==> removed SSH endpoint"
 code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/ssh")
 [ "$code" = "404" ] || fail "/ssh should be 404 (got $code)"
 pass "/ssh is gone"
+
+echo "==> sub-nodes"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+    -H "X-Join-Token: wrong" \
+    --data-urlencode "name=${NODE_NAME}" \
+    --data-urlencode "url=http://127.0.0.1:${NODE_API_PORT}" \
+    --data-urlencode "key=${NODE_API_KEY}" \
+    "http://127.0.0.1:${PORT}/api/join")
+[ "$code" = "401" ] || fail "join must reject a wrong token (got $code)"
+curl -fsS -X POST -H "X-Join-Token: ${JOIN_TOKEN}" \
+    --data-urlencode "name=${NODE_NAME}" \
+    --data-urlencode "url=http://127.0.0.1:${NODE_API_PORT}" \
+    --data-urlencode "key=${NODE_API_KEY}" \
+    "http://127.0.0.1:${PORT}/api/join" | grep -q "joined ${NODE_NAME}" \
+    || fail "join through router"
+nodes_body=$(curl -fsS -H "Authorization: Bearer ${API_KEY}" \
+    "http://127.0.0.1:${API_PORT}/api/nodes")
+case "$nodes_body" in
+    *"${NODE_NAME}"*"http://127.0.0.1:${NODE_API_PORT}"*) ;;
+    *) fail "nodes list: $nodes_body" ;;
+esac
+if printf '%s' "$nodes_body" | grep -q "$NODE_API_KEY"; then
+    fail "nodes list leaked the API key"
+fi
+code=$(curl -s -o /dev/null -w '%{http_code}' \
+    "http://127.0.0.1:${API_PORT}/api/nodes")
+[ "$code" = "401" ] || fail "/api/nodes must require Bearer (got $code)"
+"$BIN" node list --check | grep -q "ok" || fail "node list --check"
+"$BIN" node status "$NODE_NAME" | grep -q "host:" || fail "node status"
+"$BIN" node exec "$NODE_NAME" -- printf 'node-exec' | grep -q "node-exec" \
+    || fail "node exec"
+curl -fsS -H "Authorization: Bearer ${API_KEY}" \
+    --data-urlencode "name=${NODE_NAME}" \
+    --data-urlencode "cmd=printf node-api" \
+    "http://127.0.0.1:${API_PORT}/api/node" | grep -q "node-api" \
+    || fail "api node exec"
+code=$(curl -s -o /dev/null -w '%{http_code}' \
+    --data-urlencode "name=${NODE_NAME}" --data-urlencode "cmd=id" \
+    "http://127.0.0.1:${API_PORT}/api/node")
+[ "$code" = "401" ] || fail "/api/node must require Bearer (got $code)"
+"$BIN" node api "$NODE_NAME" GET /api/status | grep -q "host:" || fail "node api"
+printf 'node file\n' > "$WORK/node-local.txt"
+"$BIN" node upload "$NODE_NAME" "$WORK/node-local.txt" "$WORK/node-remote.txt" >/dev/null \
+    || fail "node upload"
+grep -q "node file" "$WORK/node-remote.txt" || fail "node upload content"
+"$BIN" node download "$NODE_NAME" "$WORK/node-remote.txt" "$WORK/node-back.txt" >/dev/null \
+    || fail "node download"
+cmp -s "$WORK/node-local.txt" "$WORK/node-back.txt" || fail "node download content"
+if "$BIN" node download "$NODE_NAME" "$WORK/node-missing.txt" "$WORK/node-missing-local.txt" >/dev/null 2>&1; then
+    fail "node download must fail for a missing file"
+fi
+[ ! -e "$WORK/node-missing-local.txt" ] || fail "node download left an error file"
+"$BIN" node doctor | grep -q "all checks passed" || fail "node doctor"
+"$BIN" node remove "$NODE_NAME" --yes >/dev/null || fail "node remove"
+"$BIN" node list | grep -q "no nodes" || fail "node list after remove"
+pass "join, list, status, exec, api, files and remove"
 
 echo "==> audit log"
 [ -s "$WORK/api.log" ] || fail "audit log is empty"

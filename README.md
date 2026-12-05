@@ -6,6 +6,8 @@ Persistent, single-port control for an Ubuntu/Debian VM.
 - **One public port** (`18080`) for the API, the portal and internal HTTP services by path.
 - **No SSH bridge, no WebSocket terminal, no client script.** OpenSSH and port `22` are left untouched.
 - **systemd services** (`sshkit`, `sshkit-api`) enabled at boot with `Restart=always`.
+- **Sub-nodes**: register extra Docker hosts with one command and control them
+  from `sshkit node …` on the main node.
 - **Dependency-free Rust daemon** (`sshkitd`) with a small optional status portal.
 
 ```
@@ -59,6 +61,105 @@ sudo bash setup.sh --url 'https://app.example.net'
 
 ---
 
+## Sub-nodes (Docker hosts)
+
+A sub-node is a second Ubuntu/Debian VM that runs the same `sshkitd` router and
+root API, plus Docker for user containers. The main node keeps a registry in
+`/etc/sshkit/nodes.conf` (mode `600`) with one line per node:
+
+```text
+name<TAB>public url<TAB>API key<TAB>added
+```
+
+The API keys are never returned by `/api/nodes`; only the main node can read
+the registry. Joining requires the cluster join token stored on the main node
+at `/etc/sshkit/join.token` (mode `600`). Rotate it with
+`sshkit node token --rotate`; the API restarts itself so the new token applies.
+
+### 1. Update the main node and read its join token
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/JamalMellouki/setupssh/main/setup.sh
+sudo bash setup.sh --update
+sudo sshkit node token
+```
+
+`setup.sh --update` keeps the existing API key, portal password and registry.
+
+### 2. Install the sub-node with one command
+
+Run this on the new VM, as root, in the platform browser terminal:
+
+```bash
+sudo URL='https://node1.example.net' JOIN='<join-token>' \
+  bash -c "$(curl -fsSL https://raw.githubusercontent.com/JamalMellouki/setupssh/main/nodes/setup.sh)"
+```
+
+`URL` is the node's own public HTTPS URL (the platform route to port `18080`),
+not the main node's URL. The installer:
+
+- grows the root partition/filesystem to use the disk;
+- creates a swap file (4 GiB for a typical 4 GiB VM) and 50% zram with zstd;
+- removes snapd, multipath, modem-manager, fwupd, apport, udisks and other
+  services that are not needed on a Docker host; `sshd` and port `22` are not
+  modified;
+- installs Docker with log rotation, a private `sshkit-net` bridge and
+  `DOCKER-USER` rules that keep container addresses off the public interface;
+- installs the normal `sshkit` router/API and opens only `22/tcp` and
+  `18080/tcp`;
+- registers itself with the main node and verifies the control API.
+
+The node writes its own key, portal password and control examples to
+`/root/sshkit-node.txt` (mode `600`).
+
+### 3. Control it from the main node
+
+```bash
+sshkit node list --check
+sshkit node status node1
+sshkit node exec node1 -- docker ps
+sshkit node services node1
+sshkit node logs node1 --unit docker --lines 200
+sshkit node docker node1 list
+sshkit node route node1 add app 18082
+sshkit node route node1 list
+sshkit node files node1 /var/lib/docker
+sshkit node download node1 /var/log/sshkit/api.log ./api.log
+sshkit node upload node1 ./backup.tar /root/backup.tar
+sshkit node api node1 GET /api/status
+sshkit node doctor
+```
+
+`node exec` supports `--timeout 1..600` and `--confirm` for actions that the
+node API marks dangerous. `node route` is a thin wrapper around the node's own
+`sshkit route` command; it is equivalent to `node exec node1 -- sshkit route …`
+but quotes arguments for you.
+
+### User containers
+
+Each node ships `/usr/local/bin/sshkit-user`, a small wrapper that creates one
+isolated container and one `/r/<name>/` route:
+
+```bash
+sshkit-user add alice nginx:alpine 18082
+# public: https://node1.example.net/r/alice/  (portal Basic auth)
+sshkit-user list
+sshkit-user logs alice --tail 100
+sshkit-user restart alice
+sshkit-user remove alice --yes
+```
+
+The wrapper pins the container to the private `sshkit-net` network, publishes
+the port on `127.0.0.1` only, sets `--cpus`, `--memory`, `--pids-limit`,
+`--init` and `no-new-privileges`, and adds the router path. The main node can
+run the same command remotely:
+
+```bash
+sshkit node exec node1 -- sshkit-user add alice nginx:alpine 18082
+```
+
+---
+
 ## What the installer does
 
 1. Installs `ca-certificates`, `curl`, `tar` and, only if no prebuilt binary is
@@ -71,12 +172,15 @@ sudo bash setup.sh --url 'https://app.example.net'
 6. Installs and enables:
    - `sshkit.service`: the unprivileged router on `0.0.0.0:18080`.
    - `sshkit-api.service`: the root API on `127.0.0.1:18081`.
-7. Starts both services, checks `/healthz` and `/api/help`, and verifies that the
+7. Creates the sub-node join token (`/etc/sshkit/join.token`) and an empty
+   node registry (`/etc/sshkit/nodes.conf`), both mode `600` and root-owned.
+8. Starts both services, checks `/healthz` and `/api/help`, and verifies that the
    API rejects requests without the Bearer key.
-8. Removes legacy sshkit artifacts: `/ssh` code is gone, the WebSocket token and
+9. Removes legacy sshkit artifacts: `/ssh` code is gone, the WebSocket token and
    old invite files are deleted, the sshkit `sshd_config.d` drop-in is removed,
    and only keys tagged `sshkit-managed` are removed from `authorized_keys`.
-9. Writes `/root/sshkit-api.txt` with the key, the portal credentials and examples.
+10. Writes `/root/sshkit-api.txt` with the key, join token, portal credentials
+    and examples.
 
 `sshd`, its configuration and port `22` are **not** modified. No backup of the
 previous release is made before an update.
@@ -100,6 +204,9 @@ Responses are plain text. `curl` is the only client required.
 | --- | --- | --- |
 | `/api/exec` | POST | Run `bash -lc` as root: `cmd=…`, optional `timeout=1..600` (default 60) |
 | `/api/status` | GET | Host, kernel, uptime, load, memory, disk, systemd state |
+| `/api/nodes` | GET | Registered sub-nodes (names, URLs, timestamps; never keys) |
+| `/api/join` | POST | Node registration: `X-Join-Token: …`, `name=…`, `url=…`, `key=…` |
+| `/api/node` | POST | Run `cmd=…` on a registered sub-node (`name=…`, optional `timeout`) |
 | `/api/services` | GET | All systemd services |
 | `/api/service` | POST | `unit=…`, `action=…` (any `systemctl` verb) |
 | `/api/logs` | GET | `journalctl`, optional `lines=1..5000` and `unit=…` |
@@ -160,6 +267,12 @@ curl -sS -H "Authorization: Bearer $KEY" \
   "$BASE/api/docker"
 curl -sS -H "Authorization: Bearer $KEY" -H 'Confirm: yes' \
   --data-urlencode 'action=prune' "$BASE/api/docker"
+
+# Sub-nodes: list them and run a command on one
+curl -sS -H "Authorization: Bearer $KEY" "$BASE/api/nodes"
+curl -sS -H "Authorization: Bearer $KEY" \
+  --data-urlencode 'name=node1' --data-urlencode 'cmd=docker ps' \
+  "$BASE/api/node"
 ```
 
 ### Confirmations
@@ -235,6 +348,8 @@ require it. The API key, config, routes, uploads and audit log live on disk:
 | `/etc/sshkit/config.conf` | settings | `640 root:sshkit` |
 | `/etc/sshkit/routes.conf` | route table | `644` |
 | `/etc/sshkit/api.key` | 256-character API key | `600 root` |
+| `/etc/sshkit/join.token` | sub-node join token | `600 root` |
+| `/etc/sshkit/nodes.conf` | sub-node registry (includes node keys) | `600 root` |
 | `/etc/systemd/system/sshkit.service` | router unit | `644` |
 | `/etc/systemd/system/sshkit-api.service` | API unit | `644` |
 | `/root/sshkit-api.txt` | key, password and examples | `600 root` |
@@ -267,10 +382,27 @@ sshkit doctor [--url URL]      full diagnostics including public health
 sshkit route add NAME PORT [--path /r/NAME/] [--no-ws] [--keep-prefix] [--force]
 sshkit route remove NAME
 sshkit route list
-sshkit selftest                parser, crypto, config and API tests
+sshkit node token [--rotate]   print or rotate the sub-node join token
+sshkit node list [--check]     registry; --check probes every node
+sshkit node add NAME URL KEY   manual registration (normally done by join)
+sshkit node remove NAME        remove from the registry (node is not touched)
+sshkit node status [NAME]      remote status; --full prints the full response
+sshkit node exec NAME [--timeout N] [--confirm] -- COMMAND
+sshkit node services NAME
+sshkit node logs NAME [--unit U] [--lines N]
+sshkit node files NAME PATH
+sshkit node docker NAME list | ACTION [TARGET] [--yes]
+sshkit node route NAME add|remove|list ...
+sshkit node api NAME METHOD PATH [--data k=v] [--confirm]
+sshkit node download NAME REMOTE LOCAL
+sshkit node upload NAME LOCAL REMOTE
+sshkit node doctor
+sshkit selftest                parser, crypto, config, API and node tests
 ```
 
 All commands accept `--config PATH` (default `/etc/sshkit/config.conf`).
+The node registry defaults to `/etc/sshkit/nodes.conf`; for tests it can be
+overridden with `SSHKIT_NODES_FILE` and `SSHKIT_JOIN_TOKEN_FILE`.
 
 Installer actions:
 
@@ -299,6 +431,11 @@ systemd unit and Docker. Treat it as the root password.
 - `/healthz` is public and returns only `ok`.
 - The portal and `/r/` use Basic auth with the password in
   `/etc/sshkit/config.conf`.
+- The sub-node join token is a cluster secret: anyone who can reach `/api/join`
+  with it can register a node and make the main node store an API key. Keep
+  `/etc/sshkit/join.token` mode `600`, rotate it with
+  `sshkit node token --rotate`, and re-join only nodes you trust. Registered
+  node keys are stored in `/etc/sshkit/nodes.conf` mode `600`.
 - There is deliberately no rate limit and no concurrency cap. If the key leaks,
   rotate it by deleting `/etc/sshkit/api.key`, running
   `sudo bash setup.sh --update`, and reading the new key from
@@ -411,10 +548,12 @@ ELF header and runs `--version` before using a downloaded binary.
 Repository layout:
 
 ```text
-setup.sh                 installer, updater, uninstaller
+setup.sh                 main-node installer, updater, uninstaller
+nodes/setup.sh           sub-node Docker-host installer
+nodes/sshkit-user.sh     per-user container wrapper
 server/src/              dependency-free Rust router, API and CLI
 server/Cargo.toml        optional Cargo build
-tests/integration.sh     end-to-end test
+tests/integration.sh     end-to-end test (including node join/exec)
 .github/workflows/       CI and release builds
 ```
 

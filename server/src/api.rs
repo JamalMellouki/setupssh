@@ -4,6 +4,7 @@
 use crate::config::{atomic_write, Config};
 use crate::crypto::{ct_eq, random_hex};
 use crate::http::{self, Conn, Request};
+use crate::nodes;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -27,6 +28,8 @@ struct Api {
     data_dir: PathBuf,
     audit: Arc<Audit>,
     secrets: Arc<Vec<String>>,
+    nodes_file: PathBuf,
+    join_token: Arc<Option<Vec<u8>>>,
 }
 
 struct Audit {
@@ -164,10 +167,33 @@ pub fn serve(
         let _ = fs::set_permissions(&temp_dir, fs::Permissions::from_mode(0o700));
     }
     let audit = Audit::new(log_file.to_path_buf())?;
+    let base_dir = Path::new(config_path)
+        .parent()
+        .unwrap_or_else(|| Path::new("/etc/sshkit"))
+        .to_path_buf();
+    let nodes_file = std::env::var_os("SSHKIT_NODES_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| base_dir.join("nodes.conf"));
+    let join_file = std::env::var_os("SSHKIT_JOIN_TOKEN_FILE")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| base_dir.join("join.token"));
+    let join_token = fs::read_to_string(&join_file)
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| nodes::valid_token(value))
+        .map(|value| value.into_bytes());
     let mut secrets = vec![
         String::from_utf8_lossy(&key).to_string(),
         config.auth_pass.clone(),
     ];
+    if let Some(value) = &join_token {
+        secrets.push(String::from_utf8_lossy(value).to_string());
+    }
+    if let Ok(registered) = nodes::load(&nodes_file) {
+        for node in registered {
+            secrets.push(node.key);
+        }
+    }
     secrets.retain(|value| !value.is_empty());
     let api = Arc::new(Api {
         key: Arc::new(key),
@@ -175,6 +201,8 @@ pub fn serve(
         data_dir: data_dir.to_path_buf(),
         audit: Arc::new(audit),
         secrets: Arc::new(secrets),
+        nodes_file,
+        join_token: Arc::new(join_token),
     });
     let listener = TcpListener::bind(bind)
         .map_err(|error| format!("cannot listen on {}: {}", bind, error))?;
@@ -224,8 +252,30 @@ fn handle(stream: std::net::TcpStream, api: Arc<Api>) {
         .bearer_token()
         .map(|value| ct_eq(value.as_bytes(), &api.key))
         .unwrap_or(false);
+    let join_authorized = req.path == "/api/join"
+        && api
+            .join_token
+            .as_ref()
+            .as_ref()
+            .map(|token| {
+                req.header("x-join-token")
+                    .map(|value| nodes::check_join_token(value, token))
+                    .unwrap_or(false)
+            })
+            .unwrap_or(false);
     let (status, exit, command) = if authorized {
         dispatch(&mut conn, &req, &api)
+    } else if req.path == "/api/join" {
+        if join_authorized {
+            dispatch(&mut conn, &req, &api)
+        } else {
+            let _ = send_text(
+                &mut conn,
+                401,
+                "unauthorized: X-Join-Token is missing or invalid\n",
+            );
+            (401, -1, None)
+        }
     } else {
         let _ = send_text(&mut conn, 401, "unauthorized: Authorization: Bearer <key>\n");
         (401, -1, None)
@@ -262,6 +312,24 @@ fn dispatch(conn: &mut Conn, req: &Request, api: &Api) -> (u16, i32, Option<Stri
                 return method_not_allowed(conn, "GET");
             }
             handle_status(conn)
+        }
+        "/api/nodes" => {
+            if req.method != "GET" {
+                return method_not_allowed(conn, "GET");
+            }
+            handle_nodes(conn, api)
+        }
+        "/api/join" => {
+            if req.method != "POST" {
+                return method_not_allowed(conn, "POST");
+            }
+            handle_join(conn, req, api)
+        }
+        "/api/node" => {
+            if req.method != "POST" {
+                return method_not_allowed(conn, "POST");
+            }
+            handle_node_exec(conn, req, api)
         }
         "/api/exec" => {
             if req.method != "POST" {
@@ -480,6 +548,121 @@ echo; echo '[systemd]'; systemctl is-system-running 2>&1 || true";
     let status = if code == 0 { 200 } else { 500 };
     let _ = send_text(conn, status, &output);
     (status, code, Some("status".to_string()))
+}
+
+fn handle_nodes(conn: &mut Conn, api: &Api) -> (u16, i32, Option<String>) {
+    let nodes = match nodes::load(&api.nodes_file) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = send_text(conn, 500, &format!("cannot read nodes: {}\n", error));
+            return (500, -1, None);
+        }
+    };
+    let mut body = String::from("NAME\tURL\tADDED\n");
+    for node in &nodes {
+        body.push_str(&format!("{}\t{}\t{}\n", node.name, node.url, node.added));
+    }
+    body.push_str(&format!("[total: {}]\n", nodes.len()));
+    let _ = send_text(conn, 200, &body);
+    (200, 0, Some("nodes".to_string()))
+}
+
+fn handle_node_exec(
+    conn: &mut Conn,
+    req: &Request,
+    api: &Api,
+) -> (u16, i32, Option<String>) {
+    let form = match body_form(conn, req) {
+        Ok(value) => value,
+        Err((status, message)) => {
+            let _ = send_text(conn, status, &format!("{}\n", message));
+            return (status, -1, None);
+        }
+    };
+    let name = form.get("name").cloned().unwrap_or_default();
+    let command = form.get("cmd").cloned().unwrap_or_default();
+    if let Err(error) = crate::config::validate_name(&name) {
+        let _ = send_text(conn, 400, &format!("invalid name: {}\n", error));
+        return (400, -1, None);
+    }
+    if command.trim().is_empty() {
+        let _ = send_text(conn, 400, "missing cmd\n");
+        return (400, -1, Some(format!("node exec {}", name)));
+    }
+    let timeout = match form.get("timeout") {
+        Some(value) => match value.parse::<u64>() {
+            Ok(number) if number >= 1 && number <= MAX_TIMEOUT => number,
+            _ => {
+                let _ = send_text(conn, 400, "timeout must be 1..600 seconds\n");
+                return (400, -1, Some(format!("node exec {}", name)));
+            }
+        },
+        None => DEFAULT_TIMEOUT,
+    };
+    match nodes::exec_capture(&api.nodes_file, &name, &command, timeout, confirmed(req)) {
+        Ok(body) => {
+            let _ = send_text(conn, 200, &body);
+            (200, 0, Some(format!("node exec {}", name)))
+        }
+        Err(error) => {
+            let _ = send_text(conn, 502, &format!("node exec failed: {}\n", error));
+            (502, -1, Some(format!("node exec {}", name)))
+        }
+    }
+}
+
+fn handle_join(conn: &mut Conn, req: &Request, api: &Api) -> (u16, i32, Option<String>) {
+    let form = match body_form(conn, req) {
+        Ok(value) => value,
+        Err((status, message)) => {
+            let _ = send_text(conn, status, &format!("{}\n", message));
+            return (status, -1, None);
+        }
+    };
+    let name = form.get("name").cloned().unwrap_or_default();
+    let url = form.get("url").cloned().unwrap_or_default();
+    let key = form.get("key").cloned().unwrap_or_default();
+    let force = form
+        .get("force")
+        .map(|value| matches!(value.as_str(), "1" | "yes" | "true"))
+        .unwrap_or(false);
+    if let Err(error) = crate::config::validate_name(&name) {
+        let _ = send_text(conn, 400, &format!("invalid name: {}\n", error));
+        return (400, -1, None);
+    }
+    let url = match nodes::validate_url(&url) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = send_text(conn, 400, &format!("invalid url: {}\n", error));
+            return (400, -1, None);
+        }
+    };
+    if !nodes::valid_key(&key) {
+        let _ = send_text(conn, 400, "invalid key: expected 256 printable characters\n");
+        return (400, -1, None);
+    }
+    if let Err(error) = nodes::verify(&url, &key) {
+        let _ = send_text(
+            conn,
+            502,
+            &format!("node did not answer its control API: {}\n", error),
+        );
+        return (502, -1, Some(format!("join {}", name)));
+    }
+    match nodes::add(&api.nodes_file, &name, &url, &key, force) {
+        Ok(node) => {
+            let body = format!(
+                "joined {}\nurl: {}\nmain will now use this node's API key.\n",
+                node.name, node.url
+            );
+            let _ = send_text(conn, 200, &body);
+            (200, 0, Some(format!("join {}", node.name)))
+        }
+        Err(error) => {
+            let _ = send_text(conn, 409, &format!("join failed: {}\n", error));
+            (409, -1, Some(format!("join {}", name)))
+        }
+    }
 }
 
 fn capture_shell(script: &str, timeout: u64) -> (String, i32) {
@@ -1020,6 +1203,11 @@ All requests are plain text. Sensitive values are redacted from logs.\n\
 \n\
 POST /api/exec          cmd=COMMAND [timeout=1..600]   (default 60s)\n\
 GET  /api/status        host, kernel, load, memory, disk\n\
+GET  /api/nodes         registered sub-nodes (keys are never returned)\n\
+POST /api/join          X-Join-Token: TOKEN name=... url=... key=...\n\
+                        (the node installer calls this once)\n\
+POST /api/node          name=NAME cmd=COMMAND [timeout=1..600]\n\
+                        (runs a command on a registered sub-node)\n\
 GET  /api/services      all systemd services\n\
 POST /api/service       unit=NAME action=VERB          (any systemctl verb)\n\
 GET  /api/logs          [lines=1..5000] [unit=NAME]    (default 200 lines)\n\
@@ -1045,6 +1233,12 @@ Examples:\n\
   curl -sS -H 'Authorization: Bearer $KEY' \\\n\
     --data-binary @backup.tar \\\n\
     '{}/api/upload?path=/tmp/backup.tar&overwrite=1'\n\
+\n\
+Sub-node control on the main node:\n\
+  sshkit node list --check\n\
+  sshkit node exec NAME -- docker ps\n\
+  sshkit node route NAME add app 18082\n\
+  sshkit node docker NAME list\n\
 \n\
 The key is stored in /etc/sshkit/api.key (mode 600) and is never logged.\n",
         crate::VERSION, base_url, base_url, base_url, base_url
@@ -1233,8 +1427,15 @@ pub fn selftest() -> Result<(), String> {
     if text.contains("hunter2") || text.contains("abc") || text.contains("verysecret") {
         return Err(format!("api: redaction failed: {}", text));
     }
-    if !help_text("https://example.test").contains("/api/exec") {
+    let help = help_text("https://example.test");
+    if !help.contains("/api/exec") || !help.contains("/api/join") || !help.contains("/api/node")
+    {
         return Err("api: help text is incomplete".to_string());
+    }
+    if !nodes::check_join_token("secret-token", b"secret-token")
+        || nodes::check_join_token("wrong", b"secret-token")
+    {
+        return Err("api: join token comparison failed".to_string());
     }
     if !valid_unit("nginx.service") || valid_unit("../etc/passwd") {
         return Err("api: unit validation failed".to_string());
